@@ -1,11 +1,26 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  lstatSync,
+  realpathSync,
+  existsSync,
+  statSync,
+  statfsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer, type IncomingMessage } from 'node:http'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { jobPattern, platforms, runError, snapshotPattern, suites, usesSnapshot } from '../cli/index.ts'
-import { createSnapshot, type Snapshot } from '../snapshot/index.ts'
+import { HttpError, sessionStore, type Session } from './sessions.ts'
+import { beginCapture, deduplicate, retain } from './retention.ts'
+import { sourceDigest, createSnapshot, type Snapshot } from '../snapshot/index.ts'
 
 const runSchema = z
   .object({
@@ -20,7 +35,8 @@ type Result = {
   status: 'QUEUED' | 'RUNNING' | 'PASSED' | 'FAILED' | 'CANCELLED' | 'ERROR'
   evidence?: unknown
 }
-type Job = Run &
+type Bound = Snapshot & Session
+type Job = Partial<Session> & { commit?: string; sourceDigest?: string; sourceProof?: string } & Run &
   Result & {
     id: string
     sha256: string
@@ -40,14 +56,6 @@ interface Adapter {
   dispatch(job: Pick<Job, 'id' | 'platform' | 'suite' | 'sha256'>): Promise<number>
   poll(requestId: number, job: Job): Promise<Result & { retryReason?: string }>
   cancel(requestId: number): Promise<void>
-}
-
-class HttpError extends Error {
-  status: number
-  constructor(status: number, message: string) {
-    super(message)
-    this.status = status
-  }
 }
 
 function save(path: string, data: unknown) {
@@ -86,6 +94,7 @@ export function createApi(
   {
     home = process.env.QIUTEST_HOME || join(homedir(), '.local/share/qiu-test'),
     snapshot = createSnapshot,
+    digest = sourceDigest,
     now = Date.now,
   } = {},
 ) {
@@ -93,6 +102,7 @@ export function createApi(
   const { project } = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))
   if (!token || typeof project !== 'string' || !isAbsolute(project))
     throw new Error('Invalid QiuTest configuration')
+  const bindings = sessionStore(home, project)
   const authorization = Buffer.from('Bearer ' + token)
   const jobs = new Map<string, Job>()
   const jobDir = join(home, 'jobs')
@@ -101,37 +111,128 @@ export function createApi(
   const timestamp = () => new Date(now()).toISOString()
   for (const dir of [jobDir, snapshots, join(home, 'input')]) mkdirSync(dir, { recursive: true, mode: 0o700 })
 
+  // Serialize filesystem crawls. Never run multiple compressors or queue unbounded closures.
+  let tail = Promise.resolve()
+  let waiting = 0
+  const busy = new Set<string>()
+  function serialized<T>(fn: () => Promise<T>): Promise<T> {
+    if (waiting >= 12) throw new HttpError(429, 'Controller busy, retry later')
+    waiting++
+    const result = tail.then(fn).finally(() => {
+      waiting--
+    })
+    tail = result.then(
+      () => {},
+      () => {},
+    )
+    return result
+  }
+  function protectedIds() {
+    const activeIds = new Set(busy)
+    for (const job of jobs.values())
+      if ((active(job) || job.cancelRequested) && job.snapshotId) activeIds.add(job.snapshotId)
+    return activeIds
+  }
+  function pruneHistory() {
+    // The JSON report remains addressable on disk.
+    if (jobs.size <= 128) return
+    for (const [id, job] of jobs) {
+      if (jobs.size <= 96) break
+      if (!active(job) && !job.cancelRequested) jobs.delete(id)
+    }
+  }
   function store(job: Job) {
     job.updatedAt = timestamp()
     save(join(jobDir, job.id + '.json'), job)
     jobs.set(job.id, job)
-    if (!active(job)) {
+    pruneHistory()
+    if (!active(job) && !job.cancelRequested) {
       rmSync(input(job.id), { force: true })
       rmSync(join(home, 'input', job.id + '.runtime.zip'), { force: true })
     }
     return job
   }
 
-  for (const name of readdirSync(jobDir)) {
+  for (const name of readdirSync(jobDir).sort(
+    (a, b) => statSync(join(jobDir, a)).mtimeMs - statSync(join(jobDir, b)).mtimeMs,
+  )) {
     if (!name.endsWith('.json') || !jobPattern.test(name.slice(0, -5))) continue
     const job: Job = JSON.parse(readFileSync(join(jobDir, name), 'utf8'))
     if (name !== job.id + '.json') throw new Error('Job metadata mismatch')
     jobs.set(job.id, job)
+    pruneHistory()
   }
 
-  async function capture() {
+  function collect(dryRun = false) {
+    return retain(home, protectedIds(), now(), dryRun)
+  }
+  async function capture(session: Session): Promise<Bound> {
+    const commit = bindings.verify(session)
+    collect()
+    const disk = statfsSync(home)
+    if (disk.bavail * disk.bsize < 2 * 1024 ** 3) throw new HttpError(507, 'Insufficient snapshot space')
+    const dir = join(snapshots, randomUUID())
+    beginCapture(home, dir)
+    busy.add(dir)
     try {
-      const data = await snapshot(project, join(snapshots, randomUUID()))
+      const data = { ...(await snapshot(session.workspaceRoot, dir)), ...session }
+      if (bindings.verify(session) !== commit || data.commit !== commit)
+        throw new HttpError(409, 'Worktree changed during snapshot')
+      deduplicate(home, data)
       save(join(snapshots, data.id + '.json'), data)
       return data
-    } catch {
-      throw new HttpError(500, 'Unable to create project snapshot')
+    } catch (error) {
+      rmSync(dir, { recursive: true, force: true })
+      if (error instanceof HttpError) throw error
+      throw new HttpError(409, 'Snapshot rejected. Check source stability and file exclusions')
+    } finally {
+      busy.delete(dir)
     }
   }
 
-  function lookup(id: string): Snapshot {
+  async function current(session: Session, source: Partial<Bound>) {
     try {
-      return JSON.parse(readFileSync(join(snapshots, id + '.json'), 'utf8'))
+      if (
+        session.sessionId !== source.sessionId ||
+        session.workspaceRoot !== source.workspaceRoot ||
+        session.branch !== source.branch ||
+        session.taskId !== source.taskId ||
+        session.baseCommit !== source.baseCommit ||
+        session.mode !== source.mode ||
+        bindings.verify(session) !== source.commit
+      )
+        return false
+      return (
+        (await digest(session.workspaceRoot)) === source.sourceDigest &&
+        bindings.verify(session) === source.commit
+      )
+    } catch {
+      return false
+    }
+  }
+  async function report(job: Job, session?: Session) {
+    if (!job.snapshotId || active(job)) return job
+    const valid = session && (await serialized(() => current(session, job)))
+    return {
+      ...job,
+      executionStatus: job.status,
+      freshness: !session ? 'ARCHIVED' : valid ? 'CURRENT' : 'STALE',
+      status: job.status === 'PASSED' && !valid ? (session ? 'STALE' : 'ARCHIVED') : job.status,
+    }
+  }
+
+  function lookup(id: string): Bound {
+    try {
+      const data = JSON.parse(readFileSync(join(snapshots, id + '.json'), 'utf8'))
+      if (data.id !== id || !existsSync(data.archive)) throw new HttpError(410, 'Snapshot expired')
+      if (
+        dirname(dirname(data.archive)) !== snapshots ||
+        join(dirname(data.archive), id + '.zip') !== data.archive ||
+        realpathSync(data.archive) !== data.archive ||
+        !lstatSync(data.archive).isFile()
+      )
+        throw new HttpError(410, 'Invalid snapshot path')
+      return data
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HttpError(404, 'Unknown snapshot')
       throw error
@@ -155,15 +256,41 @@ export function createApi(
     return store({ ...jobs.get(id)!, requestId })
   }
 
-  async function submit(run: Run, retryOf?: string) {
-    const data = run.snapshotId
-      ? lookup(run.snapshotId)
-      : usesSnapshot(run.suite)
-        ? await capture()
-        : undefined
+  // Independent of the bounded report cache. Only remember suites this task actually used.
+  const suitePath = (session: Session) => join(home, 'sessions', session.sessionId + '.suites.json')
+  function remembered(session: Session): Run['suite'][] {
+    const path = suitePath(session)
+    return existsSync(path)
+      ? z
+          .array(z.enum(suites))
+          .parse(JSON.parse(readFileSync(path, 'utf8')))
+          .filter(usesSnapshot)
+      : []
+  }
+  function idle(session: Session) {
+    if ([...jobs.values()].some((j) => j.sessionId === session.sessionId && (active(j) || j.cancelRequested)))
+      throw new HttpError(409, 'Session still has active tests')
+  }
+  async function submit(run: Run, session?: Session, retryOf?: string) {
+    const needsSource = usesSnapshot(run.suite)
+    if (needsSource && !session) throw new HttpError(403, 'Source tests require a session worktree')
+    if (session) bindings.verify(session)
+    let data: Bound | undefined
+    if (run.snapshotId) {
+      data = lookup(run.snapshotId)
+      if (!session || session.sessionId !== data.sessionId) throw new HttpError(403, 'Foreign snapshot')
+      if (!(await current(session, data)))
+        throw new HttpError(409, 'Stale snapshot, capture changed source again')
+    } else if (needsSource && session) data = await capture(session)
+    if (needsSource && session?.mode === 'task' && run.platform === 'windows')
+      save(suitePath(session), [...new Set([...remembered(session), run.suite])])
     const id = randomUUID()
     const job = store({
       ...run,
+      ...session,
+      commit: data?.commit,
+      sourceDigest: data?.sourceDigest,
+      sourceProof: data?.sourceProof,
       id,
       retryOf,
       status: 'QUEUED',
@@ -288,6 +415,11 @@ export function createApi(
     }
     const path = req.url || ''
     if (req.method === 'GET') {
+      if (path === '/sessions/suites') {
+        const session = bindings.resolve(req, true)!
+        idle(session)
+        return { suites: remembered(session) }
+      }
       if (path === '/devices') {
         try {
           return { devices: await adapter.devices() }
@@ -297,21 +429,51 @@ export function createApi(
       }
       if (path === '/jobs') {
         return {
-          jobs: [...jobs.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50),
+          jobs: [...jobs.values()]
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+            .slice(0, 50)
+            .map((job) =>
+              job.snapshotId && !active(job)
+                ? {
+                    ...job,
+                    executionStatus: job.status,
+                    status: job.status === 'PASSED' ? 'UNCHECKED' : job.status,
+                    freshness: 'UNCHECKED',
+                  }
+                : job,
+            ),
         }
       }
     } else if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed')
 
     if (req.method === 'POST') {
       const body = await readBody(req)
+      if (path === '/sessions') return bindings.open(req, body)
       if (path === '/jobs') {
         const run = runSchema.safeParse(body)
         if (!run.success) throw new HttpError(400, 'Invalid job parameters')
-        return submit(run.data)
+        const session = bindings.resolve(req, usesSnapshot(run.data.suite))
+        return serialized(() => submit(run.data, session))
       }
       if (!z.object({}).strict().safeParse(body).success) throw new HttpError(400, 'Expected an empty object')
+      if (path === '/gc' || path === '/gc/preview')
+        return serialized(async () => collect(path.endsWith('preview')))
+      if (path === '/sessions/close')
+        return serialized(async () => {
+          const session = bindings.resolve(req, true)!
+          idle(session)
+          const closed = bindings.close(session)
+          rmSync(suitePath(closed), { force: true })
+          try {
+            collect()
+          } catch {
+            console.error('Cleanup deferred until next retention sweep')
+          }
+          return closed
+        })
       if (path === '/snapshots') {
-        const { archive: _, ...data } = await capture()
+        const session = bindings.resolve(req, true)!
+        const { archive: _, ...data } = await serialized(() => capture(session))
         return data
       }
     }
@@ -319,24 +481,30 @@ export function createApi(
     if (!match || !jobPattern.test(match[1]) || (req.method === 'POST') !== Boolean(match[2])) {
       throw new HttpError(404, 'Unknown endpoint')
     }
-    const job = jobs.get(match[1])
+    const historical = join(jobDir, match[1] + '.json')
+    const job: Job | undefined =
+      jobs.get(match[1]) ??
+      (existsSync(historical) ? JSON.parse(readFileSync(historical, 'utf8')) : undefined)
     if (!job) throw new HttpError(404, 'Unknown job')
+    const session = bindings.resolve(req, Boolean(job.sessionId && match[2]))
+    if (job.sessionId && session && job.sessionId !== session.sessionId)
+      throw new HttpError(403, 'Job belongs to another session')
     if (match[2] === 'retry') {
       if (active(job) || job.cancelRequested) throw new HttpError(409, 'Job is still active')
       const { platform, suite, snapshotId } = job
-      return submit({ platform, suite, snapshotId }, job.id)
+      return serialized(() => submit({ platform, suite, snapshotId }, session, job.id))
     }
     if (match[2] === 'cancel') {
-      if (!active(job)) return job
+      if (!active(job)) return report(job, session)
       if (job.requestId === undefined && !polling.has(job.id))
         throw new HttpError(409, 'Dispatch still in progress')
       try {
-        return await check(job.id, true)
+        return report(await check(job.id, true), session)
       } catch {
         throw new HttpError(502, 'Could not confirm cancellation')
       }
     }
-    return job
+    return report(job, session)
   }
 
   const server = createServer({ requestTimeout: 15_000 }, async (req, res) => {
@@ -354,11 +522,23 @@ export function createApi(
     for (const job of jobs.values()) {
       if (active(job) && job.requestId === undefined)
         store({ ...job, status: 'ERROR', cancelRequested: false, error: 'Dispatch interrupted' })
-      else if (!active(job)) rmSync(input(job.id), { force: true })
+      else if (!active(job) && !job.cancelRequested) rmSync(input(job.id), { force: true })
     }
     monitor()
     const timer = setInterval(monitor, 1500)
-    server.once('close', () => clearInterval(timer))
+    const cleanup = setInterval(() => {
+      if (!waiting) {
+        try {
+          collect()
+        } catch {
+          console.error('Retention unavailable')
+        }
+      }
+    }, 3600000)
+    server.once('close', () => {
+      clearInterval(timer)
+      clearInterval(cleanup)
+    })
   })
   return server
 }

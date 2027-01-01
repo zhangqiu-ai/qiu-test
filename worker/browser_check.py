@@ -10,7 +10,7 @@ def check(node, expected, workdir, job):
         with tempfile.TemporaryDirectory(dir=workdir) as tmp:
             with zipfile.ZipFile(archive) as z:
                 z.extractall(tmp)
-            cwd = Path.cwd()/Path(tmp).name
+            cwd = Path(tmp)
             env = {k:v for k,v in os.environ.items() if k.upper() in {
                 'LOCALAPPDATA','USERPROFILE','APPDATA','HOME','TEMP','TMP','TMPDIR','WINDIR','SYSTEMROOT',
                 'PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','PATH','COMSPEC','SYSTEMDRIVE','PATHEXT'}}

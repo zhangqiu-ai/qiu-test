@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { start, finish as release } from './worktree.ts'
+import { headers, openClaim, clearClaim, type Open } from './claims.ts'
+import type { Session } from '../controller/sessions.ts'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -10,7 +13,7 @@ export const suites = ['probe', 'shortcuts', 'browser', 'electron', 'native', 'l
 export const jobPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
 export const snapshotPattern = /^[a-zA-Z0-9_-]+$/
 type Device = { name: string; platform: string; online: boolean }
-type Job = { id: string; status: string; evidence?: unknown }
+type Job = Partial<Session> & { id: string; status: string; commit?: string; evidence?: unknown }
 type Run = { platform: (typeof platforms)[number]; suite: (typeof suites)[number]; snapshotId?: string }
 export function usesSnapshot(suite: Run['suite']) {
   return suite === 'shortcuts' || suite === 'electron' || suite === 'lan'
@@ -23,15 +26,19 @@ export function runError({ platform, suite, snapshotId }: Run) {
     return 'Only shortcuts, electron and lan use a snapshot'
 }
 
-const terminal = new Set(['PASSED', 'FAILED', 'CANCELLED', 'ERROR'])
+const terminal = new Set(['PASSED', 'FAILED', 'CANCELLED', 'ERROR', 'STALE', 'ARCHIVED'])
 
-async function request<T>(path: string, body?: object): Promise<T> {
+async function request<T>(path: string, body?: object, root?: string, key?: string): Promise<T> {
   const home = process.env.QIUTEST_HOME || join(homedir(), '.local/share/qiu-test')
   const token = (await readFile(join(home, 'api.token'), 'utf8')).trim()
   if (!token) throw new Error('Missing QiuTest API token')
   const response = await fetch('http://127.0.0.1:7422' + path, {
     method: body ? 'POST' : 'GET',
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    headers: {
+      ...(key ? { 'x-qiutest-key': key } : await headers(root)),
+      Authorization: 'Bearer ' + token,
+      'Content-Type': 'application/json',
+    },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(180_000),
     redirect: 'error',
@@ -52,15 +59,25 @@ function jobPath(id: string) {
 // The CLI and MCP server share one fixed local endpoint and the same allowed actions.
 export const api = {
   devices: () => request<{ devices: Device[] }>('/devices'),
-  snapshot: () => request<unknown>('/snapshots', {}),
+  open: (input: Open) => openClaim(input, (key) => request<Session>('/sessions', input, undefined, key)),
+  close: async (root: string) => {
+    const session = await request<Session>('/sessions/close', {}, root)
+    await clearClaim(root)
+    return session
+  },
+  plan: (root: string) => request<{ suites: Run['suite'][] }>('/sessions/suites', undefined, root),
+  gc: (apply = false) => request<unknown>(apply ? '/gc' : '/gc/preview', {}),
+  snapshot: (root?: string) => request<{ id: string; sha256: string } & Session>('/snapshots', {}, root),
   jobs: () => request<unknown>('/jobs'),
-  run: (input: Run) => request<Job>('/jobs', input),
-  report: (id: string) => request<Job>(jobPath(id)),
-  retry: (id: string) => request<Job>(jobPath(id) + '/retry', {}),
-  cancel: (id: string) => request<unknown>(jobPath(id) + '/cancel', {}),
+  run: (input: Run, root?: string) => request<Job>('/jobs', input, root),
+  report: (id: string, root?: string) => request<Job>(jobPath(id), undefined, root),
+  retry: (id: string, root?: string) => request<Job>(jobPath(id) + '/retry', {}, root),
+  cancel: (id: string, root?: string) => request<unknown>(jobPath(id) + '/cancel', {}, root),
 }
 
-const usage = `qiu-test devices | snapshot | jobs
+const usage = `qiu-test start TASK | finish | integrate TASK [--suite electron|shortcuts|lan] | gc [--apply]
+Source tests require a dedicated worktree. Run inside it or supply --workspace PATH.
+qiu-test devices | snapshot | jobs
 qiu-test run [--platform windows|macos] [--suite probe|shortcuts|browser|electron|native|lan] [--source snapshot | --snapshot ID] [--wait]
 qiu-test report ID | retry ID [--wait] | cancel ID
 Defaults to windows probe. A snapshot without --suite selects shortcuts.
@@ -72,14 +89,36 @@ function choice<T extends string>(value: string, allowed: readonly T[]): T {
   return match
 }
 
-async function finish(job: Job, wait: boolean) {
+async function finish(job: Job, wait: boolean, root?: string) {
   const deadline = Date.now() + 20 * 60_000
   while (wait && !terminal.has(job.status)) {
     if (Date.now() >= deadline) throw new Error('Timed out waiting for job ' + job.id)
     await delay(1000)
-    job = await api.report(job.id)
+    job = await api.report(job.id, root)
   }
   return { data: job, code: terminal.has(job.status) && job.status !== 'PASSED' ? 1 : 0 }
+}
+
+export async function integrate(id: string, suites: Run['suite'][], cwd: string, expected?: string) {
+  const session = await start(id, 'integration', cwd)
+  const results: Job[] = []
+  try {
+    if (expected && session.baseCommit !== expected) throw Error('feature/dev advanced before integration')
+    const root = session.workspaceRoot
+    const snapshot = await api.snapshot(root)
+    for (const suite of suites) {
+      const result = await finish(
+        await api.run({ platform: 'windows', suite, snapshotId: snapshot.id }, root),
+        true,
+        root,
+      )
+      results.push(result.data)
+      if (result.code) break
+    }
+    return results
+  } finally {
+    await release(session.workspaceRoot)
+  }
 }
 
 export async function execute(args: string[]) {
@@ -90,6 +129,8 @@ export async function execute(args: string[]) {
     args,
     allowPositionals: true,
     options: {
+      workspace: { type: 'string' },
+      apply: { type: 'boolean' },
       platform: { type: 'string' },
       suite: { type: 'string' },
       source: { type: 'string' },
@@ -100,28 +141,44 @@ export async function execute(args: string[]) {
     },
   })
   if (values.help || !args.length) return { data: usage, code: 0 }
-  const needsId = ['report', 'retry', 'cancel'].includes(command)
+  const root = values.workspace
+  const needsId = ['start', 'integrate', 'report', 'retry', 'cancel'].includes(command)
   const runOptions = [values.platform, values.suite, values.source, values.snapshot]
   if (
     extra.length ||
     needsId !== (id !== undefined) ||
-    (command !== 'run' && runOptions.some((value) => value !== undefined)) ||
+    (values.apply && command !== 'gc') ||
+    (command === 'integrate' && (values.platform || values.source || values.snapshot || root)) ||
+    (!['integrate', 'run'].includes(command) && runOptions.some((value) => value !== undefined)) ||
     (values.wait && !['run', 'retry'].includes(command))
   )
     throw new Error(usage)
   switch (command) {
+    case 'start': {
+      return { data: await start(id, 'task', root), code: 0 }
+    }
+    case 'finish': {
+      return { data: await release(root || process.cwd()), code: 0 }
+    }
+    case 'gc':
+      return { data: await api.gc(values.apply), code: 0 }
+    case 'integrate': {
+      const suite = choice(values.suite || 'electron', ['electron', 'shortcuts', 'lan'] as const)
+      const [data] = await integrate(id, [suite], process.cwd())
+      return { data, code: data.status === 'PASSED' ? 0 : 1 }
+    }
     case 'devices':
       return { data: await api.devices(), code: 0 }
     case 'snapshot':
-      return { data: await api.snapshot(), code: 0 }
+      return { data: await api.snapshot(root), code: 0 }
     case 'jobs':
       return { data: await api.jobs(), code: 0 }
     case 'report':
-      return finish(await api.report(id), false)
+      return finish(await api.report(id, root), false)
     case 'retry':
-      return finish(await api.retry(id), !!values.wait)
+      return finish(await api.retry(id, root), !!values.wait, root)
     case 'cancel':
-      return { data: await api.cancel(id), code: 0 }
+      return { data: await api.cancel(id, root), code: 0 }
     case 'run': {
       const snapshotId = values.snapshot
       if (values.source !== undefined && (values.source !== 'snapshot' || snapshotId !== undefined)) {
@@ -133,7 +190,7 @@ export async function execute(args: string[]) {
       const suite = choice(values.suite ?? (values.source || snapshotId ? 'shortcuts' : 'probe'), suites)
       const error = runError({ platform, suite, snapshotId: snapshotId ?? values.source })
       if (error) throw new Error(error)
-      return finish(await api.run({ platform, suite, snapshotId }), !!values.wait)
+      return finish(await api.run({ platform, suite, snapshotId }, root), !!values.wait, root)
     }
     default:
       throw new Error(usage)

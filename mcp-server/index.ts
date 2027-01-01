@@ -10,8 +10,35 @@ function result(data: unknown) {
 
 export function createServer() {
   const server = new McpServer({ name: 'qiu-test', version: '0.1.0' })
-  const job = { jobId: z.string().regex(jobPattern) }
+  const workspaceRoot = z
+    .string()
+    .max(2048)
+    .optional()
+    .describe('Absolute path returned by start_session. Required outside that worktree for source tests.')
+  const job = { workspaceRoot, jobId: z.string().regex(jobPattern) }
 
+  server.registerTool(
+    'start_session',
+    {
+      description:
+        'Create a dedicated clean Qiuge worktree before coding. Provide the registered repository root.',
+      inputSchema: {
+        taskId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/),
+        projectRoot: z.string().max(2048),
+        mode: z.enum(['task', 'integration']).default('task'),
+      },
+    },
+    async ({ taskId, mode, projectRoot }) =>
+      result(await (await import('../cli/worktree.ts')).start(taskId, mode, projectRoot)),
+  )
+  server.registerTool(
+    'finish_session',
+    {
+      description: 'Close and remove only your clean merged worktree after all jobs end.',
+      inputSchema: { workspaceRoot: z.string().max(2048) },
+    },
+    async ({ workspaceRoot }) => result(await (await import('../cli/worktree.ts')).finish(workspaceRoot)),
+  )
   server.registerTool(
     'list_devices',
     {
@@ -36,9 +63,10 @@ export function createServer() {
   server.registerTool(
     'create_snapshot',
     {
-      description: 'Freeze the current registered project workspace for testing.',
+      description: 'Freeze only the session worktree.',
+      inputSchema: { workspaceRoot },
     },
-    async () => result(await api.snapshot()),
+    async ({ workspaceRoot }) => result(await api.snapshot(workspaceRoot)),
   )
 
   server.registerTool(
@@ -47,15 +75,16 @@ export function createServer() {
       description:
         'Queue probe, browser or shortcuts on either platform. Windows also supports native (FlaUI), electron (test build and mold restart), and lan (two-device file sync). Shortcuts, electron and lan use a fresh snapshot unless snapshotId is provided.',
       inputSchema: {
+        workspaceRoot,
         platform: z.enum(platforms),
         suite: z.enum(suites),
         snapshotId: z.string().max(128).regex(snapshotPattern).optional(),
       },
     },
-    async (input) => {
+    async ({ workspaceRoot, ...input }) => {
       const error = runError(input)
       if (error) throw new Error(error)
-      return result(await api.run(input))
+      return result(await api.run(input, workspaceRoot))
     },
   )
 
@@ -65,8 +94,8 @@ export function createServer() {
       description: 'Check job progress by ID.',
       inputSchema: job,
     },
-    async ({ jobId }) => {
-      const { id, status } = await api.report(jobId)
+    async ({ jobId, workspaceRoot }) => {
+      const { id, status } = await api.report(jobId, workspaceRoot)
       return result({ id, status })
     },
   )
@@ -77,7 +106,7 @@ export function createServer() {
       description: 'Read a complete job report.',
       inputSchema: job,
     },
-    async ({ jobId }) => result(await api.report(jobId)),
+    async ({ jobId, workspaceRoot }) => result(await api.report(jobId, workspaceRoot)),
   )
 
   server.registerTool(
@@ -86,8 +115,8 @@ export function createServer() {
       description: 'Read recorded evidence for a job.',
       inputSchema: job,
     },
-    async ({ jobId }) => {
-      const { id, status, evidence } = await api.report(jobId)
+    async ({ jobId, workspaceRoot }) => {
+      const { id, status, evidence } = await api.report(jobId, workspaceRoot)
       return result({ id, status, evidence: evidence ?? null })
     },
   )
@@ -98,7 +127,7 @@ export function createServer() {
       description: 'Request cancellation of a job.',
       inputSchema: job,
     },
-    async ({ jobId }) => result(await api.cancel(jobId)),
+    async ({ jobId, workspaceRoot }) => result(await api.cancel(jobId, workspaceRoot)),
   )
 
   server.registerTool(
@@ -107,10 +136,21 @@ export function createServer() {
       description: 'Request a retry of an existing job.',
       inputSchema: job,
     },
-    async ({ jobId }) => result(await api.retry(jobId)),
+    async ({ jobId, workspaceRoot }) => result(await api.retry(jobId, workspaceRoot)),
   )
 
   return server
 }
 
-if (import.meta.main) await createServer().connect(new StdioServerTransport())
+if (import.meta.main) {
+  if (
+    !(
+      process.env.QIUTEST_SESSION_OWNER ||
+      process.env.CODEX_THREAD_ID ||
+      process.env.CLAUDE_CODE_SESSION_ID ||
+      process.env.GEMINI_SESSION_ID
+    )
+  )
+    process.env.QIUTEST_SESSION_OWNER = crypto.randomUUID()
+  await createServer().connect(new StdioServerTransport())
+}

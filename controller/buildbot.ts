@@ -91,7 +91,18 @@ export async function cancel(id: number) {
   else await control('buildrequests/' + id, 'cancel', { reason: 'QiuTest cancel' })
 }
 
-export async function poll(id: number, job: { id: string; platform: string; suite: string; sha256: string }) {
+export async function poll(
+  id: number,
+  job: {
+    id: string
+    platform: string
+    suite: string
+    sha256: string
+    sourceProof?: string
+    sourceDigest?: string
+    commit?: string
+  },
+) {
   const {
     buildrequests: [request],
   } = await get<{ buildrequests: { complete: boolean; claimed: boolean; results: number }[] }>(
@@ -103,6 +114,7 @@ export async function poll(id: number, job: { id: string; platform: string; suit
   const root = 'builds/' + build.buildid + '/steps'
   const { steps, meta } = await get<{ steps: Step[]; meta?: { total: number } }>(root)
   const verify = steps.find((s) => s.name === 'verify')
+  let resources: Record<string, unknown> | undefined
   const records: Record<string, unknown>[] = []
   if (verify && verify.results !== 3) {
     const path = root + '/' + verify.number + '/logs'
@@ -113,6 +125,7 @@ export async function poll(id: number, job: { id: string; platform: string; suit
         .map((c) => c.content)
         .join('')
         .split(/\r?\n/)) {
+        if (line.startsWith('oQIURESOURCE ')) resources = JSON.parse(line.slice('oQIURESOURCE '.length))
         if (line.startsWith('oQIUTEST ')) records.push(JSON.parse(line.slice(9)))
       }
     }
@@ -126,6 +139,7 @@ export async function poll(id: number, job: { id: string; platform: string; suit
       : undefined
   const evidence = {
     archive,
+    resources,
     buildId: build.buildid,
     url: base + '#/builders/' + build.builderid + '/builds/' + build.number,
     seconds: build.complete_at - build.started_at,
@@ -134,6 +148,13 @@ export async function poll(id: number, job: { id: string; platform: string; suit
   }
   const confirmed =
     verify?.results === 0 &&
+    (!job.commit || records[1]?.commit === job.commit) &&
+    (!job.sourceDigest || records[1]?.sourceDigest === job.sourceDigest) &&
+    (!job.sourceProof || records[1]?.sourceProof === job.sourceProof) &&
+    (job.platform !== 'windows' ||
+      (resources?.job === job.id &&
+        resources.workspaceRemoved === true &&
+        resources.activeProcesses === 0)) &&
     (job.suite !== 'lan' || steps.some((s) => s.name === 'lan-result' && s.results === 0)) &&
     confirmedEvidence(job, records, archive)
   const status =
@@ -174,6 +195,7 @@ const downloads = new Set([
   'tools.py',
   'tools',
   'deps.py',
+  'isolation.py',
   'dependencies',
   'runtime',
   'snapshot',

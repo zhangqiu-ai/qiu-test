@@ -1,12 +1,32 @@
 """Run one registered test and emit only structured evidence."""
-import json, os, platform, shutil, subprocess, sys, tempfile, re
+import json
+import os
 from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from contextlib import nullcontext
 
-sys.path.insert(0,str(Path(__file__).resolve().parent))
-target,node,suite,sha,browser_sha,job,native_sha,electron_sha = sys.argv[1:]
-actual = {'win32':'windows','darwin':'macos'}.get(sys.platform)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+actual = {'win32': 'windows', 'darwin': 'macos'}.get(sys.platform)
+workspace = None
+if actual == 'windows' and len(sys.argv) == 11 and sys.argv[-2] == '--inner':
+    if sys.stdin.buffer.read(1) != b'1':
+        sys.exit('Windows supervisor missing')
+    workspace = Path(sys.argv[-1])
+    del sys.argv[-2:]
+    for key in ('TEMP', 'TMP', 'TMPDIR'):
+        os.environ[key] = str(workspace)
+target, node, suite, sha, browser_sha, job, native_sha, electron_sha = sys.argv[1:]
 if target != actual or suite not in (('probe','shortcuts','browser','native','electron','lan') if actual=='windows' else ('probe','shortcuts','browser')):
     sys.exit('Wrong platform or suite')
+if actual == 'windows' and not workspace:
+    from isolation import supervise
+    sys.exit(supervise(job))
+
 node = shutil.which(node)
 if not node: sys.exit('Node not installed')
 report = dict(platform=actual,system=platform.platform(),arch=platform.machine(),
@@ -25,29 +45,32 @@ if report.get('elevated'):
     sys.exit('Refusing project execution with administrator privileges')
 if not report['node'].startswith('v24.'):
     sys.exit('Node 24 required')
-from restore import restore
-# Preserve deep paths without changing the machine-wide Windows long-path policy.
-workdir = str(Path.cwd())
-if actual == 'windows':
-    workdir = '\\\\?\\' + workdir
+from restore import digest, restore
 if suite == 'browser':
     from browser_check import check
-    sys.exit(check(node,browser_sha,workdir,job))
-if suite=='native':
+    sys.exit(check(node,browser_sha,workspace or Path.cwd(),job))
+if suite == 'native':
     from desktop import check
-    sys.exit(check(node,job,native_sha))
-with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+    sys.exit(check(node,job,native_sha,workspace))
+# On Windows the supervisor removes the whole tree after reaping the Job.
+with (nullcontext(workspace) if workspace else tempfile.TemporaryDirectory(dir=Path.cwd())) as tmp:
     dest = Path(tmp)/'s'
+    restore_dest = dest
+    if workspace:
+        from isolation import extended
+        restore_dest = extended(dest)
     try:
-        meta = restore('source.zip', dest, sha)
+        meta = restore('source.zip', restore_dest, sha)
     finally:
-        if actual!='windows': Path('source.zip').unlink(missing_ok=True)
+        if not workspace: Path('source.zip').unlink(missing_ok=True)
+    proof = dest/'tests/shortcutAccelerator.test.ts'
+    if proof.is_file():
+        with proof.open('rb') as source:
+            meta['sourceProof'] = digest(source)
     print('QIUTEST '+json.dumps(dict(**meta,sha256=sha)),flush=True)
-    # Node needs a conventional cwd, including on hosts with legacy Win32 limits.
-    dest = Path.cwd()/dest.parent.name/dest.name
     if suite=='electron':
         from desktop import check
-        sys.exit(check(node,job,native_sha,dest,electron_sha,meta['commit']))
+        sys.exit(check(node,job,native_sha,workspace,dest,electron_sha,meta['commit']))
     if suite=='lan':
         shutil.copyfile(dest/'tests/fixtures/localFtpEndpoint.ts',dest/'localFtpEndpoint.ts')
         shutil.copyfile('windows.ts',dest/'windows.ts')

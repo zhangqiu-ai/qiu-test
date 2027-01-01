@@ -75,7 +75,8 @@ def extract(archive, stage):
     entries = archive.infolist()
     if len(entries) > MAX_FILES + 1 or archive.getinfo(MANIFEST).file_size > MAX_MANIFEST:
         raise ValueError("Snapshot entry limit exceeded")
-    manifest = json.loads(archive.read(MANIFEST))
+    raw = archive.read(MANIFEST)
+    manifest = json.loads(raw)
     files = manifest["files"]
     if (manifest["version"] != 1 or not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", manifest["commit"])
             or len(entries) != len(files) + 1
@@ -98,7 +99,8 @@ def extract(archive, stage):
                 raise ValueError("Restored file SHA-256 mismatch")
         if item["executable"]:
             target.chmod(0o700)
-    return {"commit": manifest["commit"], "files": len(files), "deleted": len(manifest["deleted"])}
+    return {"commit": manifest["commit"], "files": len(files), "deleted": len(manifest["deleted"]),
+            "sourceDigest": hashlib.sha256(raw).hexdigest()}
 
 
 def restore(path, destination, expected_sha256):

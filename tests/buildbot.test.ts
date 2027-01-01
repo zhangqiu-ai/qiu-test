@@ -34,9 +34,11 @@ test('Buildbot success requires suite-specific Windows evidence and matching sna
     if (key.endsWith('/stdio/contents')) return Response.json({ logchunks: [{ content }] })
     return Response.json(replies[key])
   })
+  const resources = { job: id, workspaceRemoved: true, activeProcesses: 0 }
   async function status(suite: string, result: object, source = sha256) {
     const records = [{ platform, suite }, ...(suite === 'native' ? [] : [{ sha256: source }]), result]
     content = records.map((record) => 'oQIUTEST ' + JSON.stringify(record)).join('\n')
+    content += '\noQIURESOURCE ' + JSON.stringify(resources)
     return (await poll(1, { id, suite, platform, sha256: suite === 'native' ? 'none' : sha256 })).status
   }
   const native = { native: 'FlaUI.UIA3', passed: true }
@@ -53,11 +55,26 @@ test('Buildbot success requires suite-specific Windows evidence and matching sna
   assert.equal(await status('electron', electron), 'ERROR')
   writeFileSync(path, 'evidence')
   assert.equal(await status('native', native), 'PASSED')
+  resources.activeProcesses = 1
+  assert.equal(await status('native', native), 'ERROR')
+  resources.activeProcesses = 0
+  resources.workspaceRemoved = false
+  assert.equal(await status('native', native), 'ERROR')
+  resources.workspaceRemoved = true
+  resources.job = 'other-job'
+  assert.equal(await status('native', native), 'ERROR')
+  resources.job = id
   assert.equal(await status('native', { ...native, passed: false }), 'ERROR')
   assert.equal(await status('electron', electron), 'PASSED')
   assert.equal(await status('electron', { ...electron, moldRestarted: false }), 'ERROR')
   assert.equal(await status('electron', electron, 'b'.repeat(64)), 'ERROR')
   assert.equal(await status('lan', lan), 'PASSED')
+  const sourceDigest = 'd'.repeat(64)
+  const expected = { id, suite: 'lan', platform, sha256, sourceDigest }
+  assert.equal((await poll(1, expected)).status, 'ERROR')
+  content = content.replace(JSON.stringify({ sha256 }), JSON.stringify({ sha256, sourceDigest }))
+  assert.equal((await poll(1, expected)).status, 'PASSED')
+  assert.equal((await poll(1, { ...expected, sourceProof: 'e'.repeat(64) })).status, 'ERROR')
   peer.results = 2
   assert.equal(await status('lan', lan), 'ERROR')
   peer.results = 0

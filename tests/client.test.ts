@@ -90,6 +90,7 @@ test('MCP exposes only registered actions and uses the same REST client', async 
   assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name).sort(), [
     'cancel_job',
     'create_snapshot',
+    'finish_session',
     'get_device_status',
     'get_failure_evidence',
     'get_job_status',
@@ -97,6 +98,7 @@ test('MCP exposes only registered actions and uses the same REST client', async 
     'list_devices',
     'retry_test',
     'run_test',
+    'start_session',
   ])
   const status = await client.callTool({ name: 'get_device_status', arguments: { name: 'mac-01' } })
   assert.deepEqual(status.content, [{ type: 'text', text: JSON.stringify(device) }])

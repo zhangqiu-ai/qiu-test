@@ -22,6 +22,7 @@ const client = new Client({name:'QiuTest-config-check',version:'1.0.0'})
 try {
   await client.connect(new StdioClientTransport({command,args}))
   const tools = (await client.listTools()).tools
+  for (const name of ['start_session','finish_session','run_test','create_snapshot']) assert(tools.some(t=>t.name===name))
   const suites = tools.find(t=>t.name==='run_test').inputSchema.properties.suite.enum
   for (const suite of ['native','lan','electron']) assert(suites.includes(suite))
   const result = await client.callTool({name:'list_devices',arguments:{}})

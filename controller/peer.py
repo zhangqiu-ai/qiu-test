@@ -10,6 +10,8 @@ if str(UUID(job))!=job or not re.fullmatch('[0-9a-f]{64}',sha):
 home=Path.home()/'.local/share/qiu-test'
 cfg=json.loads((home/'config.json').read_text())
 repo=Path(cfg['repo'])
+sys.path.insert(0, str(repo/'deployment'))
+from locked_deps import install
 out=home/'evidence'/(job+'.lan.json')
 out.parent.mkdir(mode=0o700,exist_ok=True)
 ready=out.with_suffix('.ready')
@@ -21,6 +23,7 @@ def serve():
         source=root/'source'
         subprocess.run([sys.executable,'-I',repo/'snapshot/restore.py',home/'input'/(job+'.zip'),source,sha],
             check=True,stdout=subprocess.DEVNULL,timeout=120)
+        install(source,Path(cfg['node']),lan=True)
         env=dict(HOME=str(Path.home()),TMPDIR=tmp,PATH=str(Path(cfg['node']).parent)+':/usr/bin:/bin')
         with (root/'result').open('w') as log:
             proc=subprocess.Popen([cfg['node'],repo/'worker/lan/mac.ts',job,source],

@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { createServer, type Server } from 'node:net'
 import { homedir } from 'node:os'
@@ -64,9 +64,7 @@ async function mac(job: string, root: string) {
   const read = (file: string) => readFileSync(join(homedir(), '.local/share/qiu-test', file))
   const config = JSON.parse(read('config.json').toString('utf8'))
   const source = resolve(process.argv[3])
-  if (!existsSync(join(source, 'node_modules'))) {
-    await symlink(join(config.project, 'node_modules'), join(source, 'node_modules'), 'dir')
-  }
+  assert((await lstat(join(source, 'node_modules'))).isDirectory(), 'Expected local dependencies')
   process.chdir(source)
   progress.stage = 'load-handler'
   const require = createRequire(join(source, 'package.json'))

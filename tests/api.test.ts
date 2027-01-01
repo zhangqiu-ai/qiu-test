@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { request, type Server } from 'node:http'
@@ -9,37 +12,74 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createApi } from '../controller/api.ts'
 
 async function fixture(t: TestContext) {
-  const home = mkdtempSync(join(tmpdir(), 'qiu-api-'))
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'qiu-api-')))
   const project = join(home, 'project')
   writeFileSync(join(home, 'api.token'), 'fixture\n')
   writeFileSync(join(home, 'config.json'), JSON.stringify({ project }))
+  const git = (...args: string[]) =>
+    execFileSync(
+      'git',
+      [
+        '-C',
+        project,
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=fixture@example.invalid',
+        '-c',
+        'commit.gpgsign=false',
+        ...args,
+      ],
+      { encoding: 'utf8', stdio: 'pipe' },
+    ).trim()
+  mkdirSync(project)
+  git('init', '-q', '-b', 'feature/dev')
+  git('commit', '--allow-empty', '-qm', 'fixture')
+  const commit = git('rev-parse', 'HEAD')
+  const id = randomUUID()
+  const workspaceRoot = join(home, 'worktrees', id)
+  git('worktree', 'add', '-b', 'qiutest/' + id, workspaceRoot)
+  const key = '1'.repeat(64)
+  let fingerprint = 'b'.repeat(64)
   let clock = Date.now()
   let archive = ''
   let saved = 0
   let server: Server
   let url = ''
-  let status: 'QUEUED' | 'PASSED' | 'CANCELLED' = 'QUEUED'
+  const results = new Map<number, 'CANCELLED' | 'PASSED'>()
   const cancelled: number[] = []
   const dispatched: unknown[] = []
   const adapter: Parameters<typeof createApi>[0] = {
     devices: async () => [{ name: 'win-01', platform: 'windows', online: true }],
     dispatch: async (input) => dispatched.push(input),
-    poll: async (id) => ({ status, evidence: { requestId: id } }),
+    poll: async (id) => ({
+      status: results.get(id) ?? 'QUEUED',
+      evidence: { requestId: id },
+    }),
     cancel: async (id) => {
       cancelled.push(id)
-      status = 'CANCELLED'
+      results.set(id, 'CANCELLED')
     },
   }
   async function snapshot(root: string, outputDir: string) {
-    assert.equal(root, project)
-    mkdirSync(outputDir)
-    archive = join(outputDir, 'input.zip')
+    assert.equal(root, workspaceRoot)
+    mkdirSync(outputDir, { recursive: true })
+    archive = join(outputDir, 'SNAP-' + (saved + 1) + '.zip')
     writeFileSync(archive, 'fixture')
-    return { id: 'SNAP-' + ++saved, archive, sha256: 'a'.repeat(64), files: 2, commit: 'test' }
+    return {
+      id: 'SNAP-' + ++saved,
+      archive,
+      sha256: 'a'.repeat(64),
+      files: 2,
+      commit,
+      sourceDigest: fingerprint,
+    }
   }
   async function start() {
     if (server?.listening) await new Promise((resolve) => server.close(resolve))
-    server = createApi(adapter, { home, snapshot, now: () => clock })
+    server = createApi(adapter, { home, snapshot, digest: async () => fingerprint, now: () => clock })
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     const address = server.address()
@@ -49,7 +89,13 @@ async function fixture(t: TestContext) {
   async function call(path: string, body?: object, expected = 200, headers = {}) {
     const res = await fetch(url + path, {
       method: body ? 'POST' : 'GET',
-      headers: { authorization: 'Bearer fixture', 'content-type': 'application/json', ...headers },
+      headers: {
+        authorization: 'Bearer fixture',
+        'content-type': 'application/json',
+        'x-qiutest-session': id,
+        'x-qiutest-key': key,
+        ...headers,
+      },
       body: JSON.stringify(body),
     })
     assert.equal(res.status, expected)
@@ -69,7 +115,13 @@ async function fixture(t: TestContext) {
     rmSync(home, { recursive: true, force: true })
   })
   await start()
+  const inputSession = { workspaceRoot, taskId: 'test', mode: 'task' }
+  await call('/sessions', inputSession)
   return {
+    inputSession,
+    change: () => {
+      fingerprint = 'e'.repeat(64)
+    },
     call,
     cancelled,
     dispatched,
@@ -78,7 +130,7 @@ async function fixture(t: TestContext) {
     url,
     adapter,
     pass: () => {
-      status = 'PASSED'
+      results.set(dispatched.length, 'PASSED')
     },
     expire: (minutes = 15) => {
       clock += minutes * 60_000
@@ -318,4 +370,30 @@ test('a successful retry reports the new evidence together with the previous fai
   assert.equal(result.evidence.buildId, 42)
   assert.equal(result.infrastructureRetry.evidence.buildId, 41)
   assert.equal((await f.call('/jobs')).jobs.length, 1)
+})
+
+test('session credentials and source freshness are required across dispatch, reports and retry', async (t) => {
+  const f = await fixture(t)
+  const task = { platform: 'windows', suite: 'shortcuts' }
+  const foreign = { 'x-qiutest-key': '3'.repeat(64) }
+  await f.call('/sessions', f.inputSession, 409)
+  await f.call('/snapshots', {}, 403, foreign)
+  await f.call('/jobs', task, 403, { 'x-qiutest-session': '' })
+  const job = await f.call('/jobs', task)
+  await f.call('/sessions/close', {}, 409)
+  await f.call('/sessions/suites', undefined, 409)
+  await f.call('/jobs/' + job.id + '/cancel', {}, 403, foreign)
+  f.pass()
+  await f.start()
+  assert.equal((await f.terminal(job.id)).freshness, 'CURRENT')
+  assert.deepEqual(await f.call('/sessions/suites'), { suites: ['shortcuts'] })
+  f.change()
+  const report = await f.call('/jobs/' + job.id)
+  assert.equal(report.executionStatus, 'PASSED')
+  assert.equal(report.status, 'STALE')
+  await f.call('/jobs/' + job.id + '/retry', {}, 409)
+  await f.call('/jobs', { ...task, snapshotId: job.snapshotId }, 409)
+  assert.equal(f.dispatched.length, 1)
+  await f.call('/sessions/close', {})
+  await f.call('/snapshots', {}, 403)
 })
