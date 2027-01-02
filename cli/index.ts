@@ -139,6 +139,12 @@ export const api = {
   cancel: (id: string, root?: string) => request<unknown>(jobPath(id) + '/cancel', {}, root),
 }
 
+export const electronCases =
+  'Windows electron automatically reuses verified caches and always runs the required smoke test. ' +
+  'Add e2e/qiutest/<name>.spec.ts to your session snapshot for extra Playwright checks. ' +
+  'Each file must default-export an async (desktop, testInfo) function for its own isolated Electron instance. ' +
+  'Do not install dependencies or specify external scripts.'
+
 const usage = `qiu-test start TASK | finish | integrate TASK [--suite electron|shortcuts|lan] | gc [--apply]
 Source tests require a dedicated worktree. Run inside it or supply --workspace PATH.
 qiu-test devices | snapshot | jobs
@@ -155,6 +161,7 @@ manual latest uses the persistent offline profile and newest verified feature/de
 run --suite manual is a disposable preview of session code.
 For manual runs --wait returns when the Windows desktop is READY. CLOSED does not imply acceptance.
 Jobs held by a manual session remain queued and pause the --wait timeout.
+${electronCases}
 Defaults to windows probe. A snapshot without --suite selects shortcuts.
 Windows only: electron, native, lan, manual. Snapshots: shortcuts, electron, lan, manual. All commands accept --json.`
 

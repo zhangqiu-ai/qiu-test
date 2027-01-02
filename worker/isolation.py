@@ -98,7 +98,7 @@ def run_tree(workspace, metrics):
         group.Close()
 
 
-def supervise(job):
+def supervise(job, dependency_sha=None):
     import msvcrt
     if str(UUID(job)) != job:
         raise ValueError('Invalid job id')
@@ -115,13 +115,22 @@ def supervise(job):
             lock.write(job.encode('ascii'))
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            return run_tree(workspace, metrics)
+            os.environ.pop('QIUTEST_DERIVED_CACHE', None)
+            if not dependency_sha or os.environ.get('QIUTEST_CACHE_PROTOCOL') != '1':
+                return run_tree(workspace, metrics)
+            from cache_pool import lease, give_back
+            with lease(True, metrics) as root:
+                result = run_tree(workspace, metrics)
+                give_back(root, workspace, dependency_sha, metrics)
+                return result
     finally:
         metrics['freeBeforeCleanupBytes'] = shutil.disk_usage(parent).free
         try:
+            cleanup_start = time.monotonic()
             print('Removing job workspace', flush=True)
             remove_tree(workspace)
         finally:
-            metrics.update(workspaceRemoved=not workspace.exists(),
+            metrics.update(cleanupSeconds=round(time.monotonic()-cleanup_start,3),
+                           workspaceRemoved=not workspace.exists(),
                            freeAfterBytes=shutil.disk_usage(parent).free)
             print('QIURESOURCE ' + json.dumps(metrics), flush=True)

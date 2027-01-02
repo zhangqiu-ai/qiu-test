@@ -87,6 +87,8 @@ test('CLI rejects invalid input before dispatch and sanitizes HTTP errors', asyn
     ['report', '../devices'],
     ['cancel'],
     ['run', '--suite', 'shell'],
+    ['run', '--suite', 'electron', '--spec', '../external.spec.ts'],
+    ['run', '--suite', 'electron', '--command', 'npm ci'],
     ['run', '--platform', 'macos', '--suite', 'manual'],
     ['integrate', 'task', '--suite', 'manual'],
     ['manual', 'status'],
@@ -166,7 +168,20 @@ test('MCP exposes only registered actions and uses the same REST client', async 
   })
   await server.connect(b)
   await client.connect(a)
-  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name).sort(), [
+  const tools = (await client.listTools()).tools
+  const runTool = tools.find((tool) => tool.name === 'run_test')!
+  const help = String((await execute(['--help'])).data)
+  for (const text of [help, runTool.description!]) {
+    assert.match(text, /e2e\/qiutest\/<name>\.spec\.ts/)
+    assert.match(text, /automatically reuses verified caches/)
+  }
+  assert.deepEqual(Object.keys(runTool.inputSchema.properties!).sort(), [
+    'platform',
+    'snapshotId',
+    'suite',
+    'workspaceRoot',
+  ])
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), [
     'cancel_job',
     'create_snapshot',
     'extend_manual',
@@ -199,6 +214,13 @@ test('MCP exposes only registered actions and uses the same REST client', async 
     arguments: { suite: 'exec', platform: 'windows' },
   })
   assert.equal(forbidden.isError, true)
+  for (const extra of [{ spec: '../external.spec.ts' }, { command: 'npm ci' }]) {
+    const rejected = await client.callTool({
+      name: 'run_test',
+      arguments: { platform: 'windows', suite: 'electron', snapshotId: 'SNAP-1', ...extra },
+    })
+    assert.equal(rejected.isError, true)
+  }
   for (const name of ['extend_manual', 'stop_manual']) {
     const response = await client.callTool({ name, arguments: { jobId: id } })
     assert(!response.isError)

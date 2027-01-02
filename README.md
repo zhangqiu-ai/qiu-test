@@ -44,6 +44,35 @@ qiu-test jobs
 - `qiu-test retry <工作 UUID> --wait` 沿用原始快照。修復原始碼後應使用新的 `run`，避免重測舊內容。確認執行前的節點準備或檔案傳輸故障時，控制端在原期限內最多自動重派一次，保留首輪診斷。測試失敗、取消、逾時和不明狀態不觸發重派。成功退出碼為 0，等候後失敗、取消或錯誤為 1。
 - 回報前用本會話的 `report` 複核。只接受 `status=PASSED` 且 `freshness=CURRENT` 的原始碼驗收。HEAD 或收錄內容改變會令舊通過結果成為 `STALE`，重試舊快照會被拒絕。清單中未即時核對的歷史報告為 `UNCHECKED`，未帶會話查詢為 `ARCHIVED`；`executionStatus` 僅表示當時的執行結果。
 
+## Windows 自動測試快取
+
+Codex、Claude Code、Gemini（含 Antigravity）一律使用本會話工作樹和凍結快照。執行 `qiu-test run --platform windows --suite electron --snapshot <ID> --wait --json` 或 MCP `run_test` 即自動使用快取。不得另傳原始碼、透過 SSH 安裝套件、切換鏡像或繞過佇列自建測試環境。使用中的手測保留原狀。
+
+1. Mac 從已核對的快照讀取套件清單及鎖定檔。優先取用相符的預置或最近替代依賴包。只有缺少相符的包才在臨時目錄按 lockfile v3 準備 Windows x64 依賴，優先使用 npm 下載快取，停用安裝腳本。僅支援驗證過的 npm 公開來源與完整性摘要。現有 Electron node-gyp 的固定 Git 版本只接受本機具有對應 SHA-512 的封存檔。缺少此檔、鎖定檔不符或二進位版本未受支援時停止，不臨時執行 Git 或套件腳本。
+2. Windows 只在依賴包 SHA-256 改變或驗證失敗時接收依賴包。自動測試獨占借出同一磁碟的 `node_modules` 目錄，使用前逐檔核對唯讀包，清除新增檔並修復缺失或變動檔案。未命中則解壓。程序全部結束後移除產生的檔案再歸還，無法安全歸還時隨工作區回收。不同工作不共用可寫目錄，不把資料庫、登入狀態、個人設定、截圖或測試結果帶到下一次。
+3. 完整來源摘要（含未提交修改）、提交、依賴包、Node、執行環境、建置工具及環境變數相符時，才會驗證並複製 Prisma Client 和 Electron 測試建置到本次目錄。修改後重新取樣。每次仍執行執行環境驗證、Playwright、重啟及 FlaUI 檢查，不能以快取替代實測。
+4. Windows 的 `cache-v1` 在獨占鎖內按最近使用時間回收，最多 3 份依賴、5 份建置，兩者合計 15 GiB。磁碟可用空間低於 20 GiB 時優先移除舊項，低於 26 GiB 或鎖已占用時略過此層。基礎壓縮包、測試證據和長期手測資料不在此清理範圍。手測只使用獨立解壓的依賴和新建置。
+5. 交付前核對 `PASSED`、`freshness=CURRENT`、來源與工作編號。報告 `evidence.records` 末筆含 `cache.dependencies.hit`、`cache.buildHit`、`customCases`、各階段秒數 `timings`。另查 `evidence.resources` 的回收、峰值記憶體與快取統計。依賴歸還和清理時間已計入整體 `evidence.seconds`。
+
+### 專項 Playwright 案例
+
+固定測試未涵蓋的桌面流程，在本會話的秋哥助手原始碼加入 `e2e/qiutest/<name>.spec.ts` 後重新取樣。名稱以英數開頭，限 1–64 個英數、底線或連字號。每檔匯出一個非同步函式，第二參數可接收 Playwright 的 `TestInfo`。不另註冊測試或啟動共用服務。每案自動啟動和關閉獨立 Electron，核對報告中的檔名與 SHA-256，漏跑視為失敗。
+
+```ts
+import { expect } from '@playwright/test'
+import type { NormalElectronFixture } from '../fixtures/transition-electron'
+
+export default async function run({ page }: NormalElectronFixture) {
+  await expect(page.getByRole('button', { name: '个人离线使用', exact: true })).toBeVisible({ timeout: 45000 })
+}
+```
+
+驗證快取時先執行一次 `electron`，再從 QiuTest 執行下列回歸。僅在測試機空閒且無手測時使用。將變數指向同一會話的工作樹及快照。改為全新原始碼但沿用相同依賴時可用 `QIUTEST_EXPECT_CACHE=deps` 核對只命中依賴。
+
+```sh
+QIUTEST_DESKTOP=1 QIUTEST_EXPECT_CACHE=warm QIUTEST_WORKSPACE="$workspaceRoot" QIUTEST_SNAPSHOT="$snapshotId" npx playwright test e2e/desktop.spec.ts -g electron
+```
+
 ## 人工測試
 
 維護者要在 Windows 手測時，預設沿用長期資料。確認 `win-01` 已登入並解鎖，保留同一個 Windows 桌面。從 Mac 已登記的秋哥助手倉庫執行，沿用本次會話身分。
@@ -100,7 +129,7 @@ QIUTEST_MANUAL_JOB=<id> QIUTEST_WORKSPACE=<workspaceRoot> npx playwright test e2
 - 取得合併授權並完成本機合併後，從原倉庫執行 `qiu-test finish --workspace <工作樹絕對路徑> --json`。新提交已進入本機 `feature/dev` 時，自動在獨立整合工作樹重跑該任務實際用過的 Windows 原始碼套件，各一次。失敗時保留原任務。只回收本會話已合併、乾淨、未鎖定且無使用中工作的工作樹和對應分支。專用工作樹的 node_modules 與測試輸出視為可重建。外部合併或缺測時，合併負責人主動用 `qiu-test integrate TASK-123 --suite electron --json` 補驗。沒有全域 Git 掛鉤。
 - Mac 一次只做一次快照或內容核對，等待上限 12，磁碟可用空間不足 2 GiB 時拒絕取樣。歷史工作只快取最近一批，完整報告留在磁碟。相同壓縮內容核對雜湊後可用硬連結去重，各自仍有獨立的識別與權限。結束會話時回收可釋放的快照。
 - 每小時與取樣前掃描專用快取。`qiu-test gc --json` 預覽，`--apply` 套用。快照保存 7 天，超過 4 GiB 時從超過 1 小時的舊檔開始回收。已標記的不完整取樣至少保留 24 小時。未引用的執行環境 ZIP 保留 30 天，超過 2 GiB 時優先回收超過 24 小時的舊檔。排隊中、執行中、取消未確認、來源不明和舊版未標記的資料受保護。保留報告、失敗證據與快照索引。此清理不會刪除開發工作樹。
-- Windows 以 Job Object 管理單次工作的程序樹，結束時清理後代及獨立目錄，記錄峰值記憶體、剩餘程序、磁碟空間及清理結果。異常中斷的工作區須符合標記且超過 1 小時、已釋放鎖，後續工作才回收。每次從已驗證的唯讀壓縮檔解開專屬依賴；解開前預留解壓容量及 3 GiB 空間。
+- Windows 以 Job Object 管理單次工作的程序樹，結束時清理後代及獨立目錄，記錄峰值記憶體、剩餘程序、磁碟空間及清理結果。異常中斷的工作區須符合標記且超過 1 小時、已釋放鎖，後續工作才回收。自動化優先獨占取用已驗證的依賴目錄，手測或未命中時從唯讀壓縮檔解開專屬依賴。解開前預留解壓容量及 3 GiB 空間。
 
 Windows 快取最近一份壓縮快照、執行環境和唯讀依賴包，執行時重新驗證檔案。專案有編輯時重新取樣。未登記正式建置、安裝包、發行或任意遠端命令。
 

@@ -1,6 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, readdirSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -202,3 +204,40 @@ test("QiuTest personal offline mold survives an Electron restart", async ({}, in
     await desktop.close();
   }
 });
+
+// Only the restored source tree selects additional cases. No CLI paths, shell
+// strings, local modules or shared profiles are copied into the job.
+const caseDirectory = fileURLToPath(new URL("./qiutest", import.meta.url));
+const directory = lstatSync(caseDirectory, { throwIfNoEntry: false });
+if (directory) {
+  if (!directory.isDirectory()) throw Error("Invalid QiuTest case directory");
+  for (const file of readdirSync(caseDirectory).sort()) {
+    const location = path.join(caseDirectory, file);
+    const stat = lstatSync(location);
+    if (
+      !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\.spec\.ts$/.test(file) ||
+      !stat.isFile() ||
+      stat.nlink !== 1
+    )
+      throw Error("Expected a single regular e2e/qiutest/<name>.spec.ts file");
+
+    test("QiuTest additional case " + file, async ({}, info) => {
+      const sha256 = createHash("sha256").update(await readFile(location)).digest("hex");
+      const run = (await import(pathToFileURL(location).href)).default;
+      if (typeof run !== "function")
+        throw Error("Expected a default async function (desktop, testInfo)");
+      const desktop = await launchNormalElectron({ outputDir: info.outputPath("desktop") });
+      try {
+        const execution = run(desktop, info);
+        if (typeof execution?.then !== "function")
+          throw Error("QiuTest case must return a promise");
+        await execution;
+      } finally {
+        await desktop.close();
+      }
+      if (info.expectedStatus !== "passed" || info.errors.length)
+        throw Error("QiuTest additional case did not pass");
+      await writeFile(info.outputPath("qiutest-case.json"), JSON.stringify({ file, sha256 }));
+    });
+  }
+}

@@ -43,6 +43,9 @@ test('MCP lists the Windows suites and rejects unsupported targets before dispat
   )
   try {
     const run = (await client.listTools()).tools.find((tool) => tool.name === 'run_test')
+    expect(run?.description).toContain('reuses verified caches')
+    expect(run?.description).toContain('e2e/qiutest/<name>.spec.ts')
+    expect(run?.inputSchema.additionalProperties).toBe(false)
     const suites = ['native', 'electron', 'lan', 'manual']
     expect(run?.inputSchema.properties?.suite).toMatchObject({ enum: expect.arrayContaining(suites) })
     for (const suite of suites) {

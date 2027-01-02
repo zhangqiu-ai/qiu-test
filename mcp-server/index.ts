@@ -6,6 +6,7 @@ import { planInput, seedInput } from '../controller/demo.ts'
 import {
   api,
   currentManual,
+  electronCases,
   previewDemo,
   seedDemo,
   manualLatest,
@@ -123,13 +124,14 @@ export function createServer() {
     'run_test',
     {
       description:
-        'Queue probe, browser or shortcuts on either platform. Windows also supports native (FlaUI), electron (test build and mold restart), lan (two-device file sync) and manual (disposable task preview without persistent data, only on explicit request). Shortcuts, electron, lan and manual use a fresh snapshot unless snapshotId is provided.',
-      inputSchema: {
+        'Queue probe, browser or shortcuts on either platform. Windows also supports native (FlaUI), electron (test build and mold restart), lan (two-device file sync) and manual (disposable task preview without persistent data, only on explicit request). Shortcuts, electron, lan and manual use a fresh snapshot unless snapshotId is provided. ' +
+        electronCases,
+      inputSchema: z.strictObject({
         workspaceRoot,
         platform: z.enum(platforms),
         suite: z.enum(suites),
         snapshotId: z.string().max(128).regex(snapshotPattern).optional(),
-      },
+      }),
     },
     async ({ workspaceRoot, ...input }) => {
       const error = runError(input)

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
-import { readFileSync, statSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { api } from '../cli/index.ts'
@@ -56,6 +57,27 @@ if (process.env.QIUTEST_DESKTOP === '1') {
             initial: { platform: 'win32' },
             restarted: { platform: 'win32' },
           })
+          expect(report).toMatchObject({
+            freshness: 'CURRENT',
+            evidence: { resources: { workspaceRemoved: true, activeProcesses: 0 } },
+          })
+          const cases = join(root!, 'e2e', 'qiutest')
+          const files = statSync(cases, { throwIfNoEntry: false }) ? readdirSync(cases).sort() : []
+          expect(result.customCases).toEqual(files.map((file) => ({
+            file, sha256: createHash('sha256').update(readFileSync(join(cases, file))).digest('hex'),
+          })))
+          expect(result).toMatchObject({
+            cache: { dependencies: { hit: expect.any(Boolean) }, buildHit: expect.any(Boolean) },
+            timings: { playwright: expect.any(Number) },
+          })
+          if (process.env.QIUTEST_EXPECT_CACHE === 'warm') {
+            expect(result).toMatchObject({
+              cache: { dependencies: { hit: true }, buildHit: true },
+              timings: { generate: 0, 'test-build': 0 },
+            })
+          } else if (process.env.QIUTEST_EXPECT_CACHE === 'deps') {
+            expect(result.cache).toMatchObject({ dependencies: { hit: true }, buildHit: false })
+          }
           expect(result.dragImport).toMatch(/模具樣圖 .+\.png$/)
           expect([200, 201]).toContain(result.saveStatus)
         }

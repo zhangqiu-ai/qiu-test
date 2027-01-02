@@ -25,7 +25,7 @@ if target != actual or suite not in (('probe','shortcuts','browser','native','el
     sys.exit('Wrong platform or suite')
 if actual == 'windows' and not workspace:
     from isolation import supervise
-    sys.exit(supervise(job))
+    sys.exit(supervise(job, electron_sha if suite == 'electron' else None))
 
 node = shutil.which(node)
 if not node: sys.exit('Node not installed')
@@ -73,7 +73,7 @@ with (nullcontext(workspace) if workspace else tempfile.TemporaryDirectory(dir=P
         manual = None
         if suite=='manual':
             manual = dict(job=job,sha256=sha,commit=meta['commit'],sourceDigest=meta['sourceDigest'])
-        sys.exit(check(node,job,native_sha,workspace,dest,electron_sha,meta['commit'],manual))
+        sys.exit(check(node,job,native_sha,workspace,dest,electron_sha,meta['commit'],manual,meta['sourceDigest']))
     if suite=='lan':
         shutil.copyfile(dest/'tests/fixtures/localFtpEndpoint.ts',dest/'localFtpEndpoint.ts')
         shutil.copyfile('windows.ts',dest/'windows.ts')

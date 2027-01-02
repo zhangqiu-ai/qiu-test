@@ -1,9 +1,10 @@
 """Isolated test build and GUI checks. No release scripts or personal application profile."""
 import json, os, re, shutil, subprocess, sys, tempfile, zipfile
 from pathlib import Path
+from time import monotonic
 from deps import extract_dependencies,digest
 
-def check(node,job,native_sha,workspace,dest=None,electron_sha=None,commit=None,manual=None):
+def check(node,job,native_sha,workspace,dest=None,electron_sha=None,commit=None,manual=None,source_digest=None):
     if digest(Path('native.zip'))!=native_sha: raise ValueError('Native tool digest mismatch')
     native=workspace/'native'
     with zipfile.ZipFile('native.zip') as z: z.extractall(native)
@@ -13,7 +14,7 @@ def check(node,job,native_sha,workspace,dest=None,electron_sha=None,commit=None,
             print(run.stdout,flush=True)
             evidence.writestr('native.json',run.stdout.removeprefix('QIUTEST '))
             return run.returncode
-        return electron(node,dest,electron_sha,native,evidence,commit,manual)
+        return electron(node,dest,electron_sha,native,evidence,commit,manual,source_digest)
 
 
 def adapt_manual_profile(source):
@@ -85,11 +86,31 @@ def prepare_fixture(dest,manual=False):
     shutil.copyfile(name,dest/'e2e'/name)
     return name
 
-def electron(node,dest,electron_sha,native,evidence,commit,manual):
-    extract_dependencies(electron_sha,dest)
+def electron(node,dest,electron_sha,native,evidence,commit,manual,source_digest):
+    started=monotonic()
+    root = None
+    if manual is None and os.environ.get('QIUTEST_DERIVED_CACHE'):
+        root = Path(sys.executable).parent/'cache-v1'
+        if str(root) != os.environ['QIUTEST_DERIVED_CACHE']:
+            raise ValueError('Unexpected worker cache location')
+    dependencies = extract_dependencies(electron_sha, dest, root/'deps' if root else None)
+    cache_info = dict(dependencies=dependencies, buildHit=False)
+    print('Dependency cache '+json.dumps(dependencies),flush=True)
+    timings={'dependencies':round(monotonic()-started,3)}
+    started=monotonic()
     with zipfile.ZipFile('runtime.zip') as runtime:
         runtime.extractall(dest/'dist-codex-runtime')
+    timings['runtimeExtract']=round(monotonic()-started,3)
     spec=prepare_fixture(dest,manual is not None)
+    cases=[]
+    addons=dest/'e2e'/'qiutest'
+    if manual is None and addons.exists():
+        if addons.is_symlink() or not addons.is_dir(): raise ValueError('Unsafe QiuTest cases')
+        for file in sorted(addons.iterdir(),key=lambda entry: entry.name):
+            if (not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\.spec\.ts',file.name)
+                    or file.is_symlink() or not file.is_file() or file.stat().st_nlink!=1):
+                raise ValueError('Expected e2e/qiutest/<name>.spec.ts')
+            cases.append(dict(file=file.name,sha256=digest(file)))
     env={k:os.environ[k] for k in ('SystemRoot','WINDIR','COMSPEC','PATHEXT','ProgramFiles',
         'ProgramFiles(x86)','SystemDrive','PATH','ProgramData','ProgramW6432') if k in os.environ}
     home=native.parent/'profile'
@@ -106,6 +127,7 @@ def electron(node,dest,electron_sha,native,evidence,commit,manual):
         text=re.sub(r'(?i)(Bearer\s+|(?:password|access_token|api[_-]?key|authorization)\s*["\x27]?\s*[:=]\s*["\x27]?)[^\s"\x27,]+',r'\1[redacted]',text)
         return text
     output=dest/'test-results/transition-electron'
+    build_cache=None
     try:
         for stage,args in [
             ('runtime',['scripts/prepare-codex-runtime.mjs','--verify','--qiuge-commit',commit]),
@@ -113,7 +135,18 @@ def electron(node,dest,electron_sha,native,evidence,commit,manual):
             ('generate',['node_modules/prisma/build/index.js','generate']),
             ('test-build',['scripts/build-electron-test.mjs']),
             ('playwright',['node_modules/playwright/cli.js','test','--config','e2e/transition-electron.config.ts',
-                spec])]:
+                '--forbid-only',spec])]:
+            started=monotonic()
+            if stage=='generate' and root:
+                from build_cache import BuildCache
+                build_cache=BuildCache(root/'builds',dest,source_digest,commit,electron_sha,node,env)
+                cache_info.update(buildKey=build_cache.key,buildHit=build_cache.restore())
+                timings['buildLookup']=round(monotonic()-started,3)
+                print('Build cache '+json.dumps(cache_info),flush=True)
+                started=monotonic()
+            if stage in ('generate','test-build') and cache_info['buildHit']:
+                timings[stage]=0
+                continue
             print('Running '+stage,flush=True)
             if manual is not None and stage=='playwright':
                 from manual import run_manual
@@ -124,10 +157,20 @@ def electron(node,dest,electron_sha,native,evidence,commit,manual):
                     stdin=subprocess.DEVNULL,timeout=420 if stage=='playwright' else 180)
                 log.seek(max(0,log.tell()-512*1024))
                 evidence.writestr(stage+'.log',sanitized(log.read()))
+            timings[stage]=round(monotonic()-started,3)
             if result.returncode:
                 if stage=='runtime': Path('runtime.zip').unlink(missing_ok=True)
                 print('Failed '+stage,flush=True)
                 return 1
+            if stage=='test-build' and build_cache:
+                started=monotonic()
+                build_cache.save()
+                cache_info['published']=bool(build_cache.key and (root/'builds'/build_cache.key/'size.bytes').is_file())
+                timings['buildSave']=round(monotonic()-started,3)
+                print('Build cached: '+str(cache_info['published']),flush=True)
+        reports=[json.loads(f.read_text(encoding='utf8')) for f in output.rglob('qiutest-case.json')]
+        if sorted(reports,key=lambda row: row['file'])!=cases:
+            raise ValueError('QiuTest case missing, changed or skipped')
         files=list(output.rglob('mold-evidence.json'))
         if len(files)!=1: raise ValueError('Missing unique Electron report')
         data=json.loads(files[0].read_text(encoding='utf8'))
@@ -135,7 +178,7 @@ def electron(node,dest,electron_sha,native,evidence,commit,manual):
                 all(data[k]['passed'] and data[k]['native']=='FlaUI.UIA3' for k in ('nativeInitial','nativeRestarted'))):
             raise ValueError('Electron or native evidence incomplete')
         print('QIUTEST '+json.dumps(dict(moldRestarted=True,native='FlaUI.UIA3',saveStatus=data['saveStatus'],
-            dragImport=data['dragImport'],
+            timings=timings,cache=cache_info,customCases=cases,dragImport=data['dragImport'],
             initial=data['initial'],restarted=data['restarted'],passed=True)),flush=True)
         return 0
     finally:
