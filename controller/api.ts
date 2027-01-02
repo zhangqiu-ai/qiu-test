@@ -1,3 +1,4 @@
+import { demoPlans, discover } from './demo.ts'
 import { connectManual, control, deadline, display, receive, type Manual } from './manual.ts'
 import { execFileSync } from 'node:child_process'
 import { disposeManual, latestCommit, lastReadyCommit, lastReadyRef } from '../cli/worktree.ts'
@@ -154,6 +155,7 @@ export function createApi(
   let channel: { id: string; close: () => void } | undefined
   const inFlight = (job: Job) => active(job) || job.cancelRequested
   const windowsBusy = () => [...jobs.values()].find((j) => j.platform === 'windows' && inFlight(j))
+  const plans = demoPlans()
   const liveManual = () => [...jobs.values()].find((j) => j.manual && inFlight(j))
   function visible(job: Job) {
     return job.manual ? { ...job, manual: display(job.manual, now()) } : job
@@ -620,6 +622,7 @@ export function createApi(
           throw new HttpError(502, 'Buildbot unavailable')
         }
       }
+      if (path === '/manual/current') return discover([...jobs.values()].map(visible), now())
       if (path === '/jobs') {
         return {
           jobs: [...jobs.values()]
@@ -641,6 +644,13 @@ export function createApi(
 
     if (req.method === 'POST') {
       const body = await readBody(req)
+      if (path === '/manual/plan') return plans.preview(body, [...jobs.values()], now())
+      if (path === '/manual/seed') {
+        const { jobId, seed } = plans.confirm(body, [...jobs.values()], now())
+        const live = jobs.get(jobId)!
+        store({ ...live, manual: { ...live.manual!, seed } })
+        return { jobId, id: seed.id, status: 'pending' }
+      }
       if (path === '/sessions') return bindings.open(req, body)
       if (path === '/jobs') {
         const run = runSchema.safeParse(body)

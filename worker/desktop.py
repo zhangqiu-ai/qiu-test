@@ -78,6 +78,8 @@ def prepare_fixture(dest,manual=False):
         end=source.index('.catch(() => undefined);',start)+len('.catch(() => undefined);')
         source=adapt_manual_profile(source[:start]+source[end:])
         shutil.copyfile('manual-profile.ts',path.with_name('manual-profile.ts'))
+        for name in ('manual-demo.ts', 'manual-bridge.ts'):
+            shutil.copyfile(name, dest/'e2e'/name)
     path.write_text(source,encoding='utf8')
     name='transition-electron-manual.spec.ts' if manual else 'transition-electron-qiutest.spec.ts'
     shutil.copyfile(name,dest/'e2e'/name)

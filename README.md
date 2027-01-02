@@ -64,6 +64,20 @@ qiu-test manual stop <id> --workspace <workspaceRoot> --json
 - Playwright 核對獨立設定目錄和 IPC 版本，首次進入「个人离线使用」，其後沿用離線工作區。FlaUI 核對同一程序的可見視窗與互動桌面。交付後不自動操作介面、錄影或截圖。實機每 8 秒透過雙向 TLS 連回控制端 7444 埠；逾 35 秒未收到心跳顯示 `DISCONNECTED`。
 - 可操作後預留 2 小時。每次 `extend` 增加 1 小時，最多共 8 小時。斷線時 Windows 沿用最後確認的期限。按主視窗的 ×、執行 `stop` 或到期會結束。從原倉庫執行 `qiu-test report <id> --json` 核對結束原因及資源紀錄。`CLOSED` 只表示工作已結束，不代表人工驗收通過。
 
+### 人工測試與模擬資料
+
+以下屬既有 Windows 手測環境操作，不用開發工作樹。Codex、Claude Code、Gemini（含 Antigravity）聽到「Windows 局域網手動測試」「手測資料是空的」「填充／補模擬資料」等說法，無需維護者提及 QiuTest。純原理詢問不操作環境。
+
+1. 先執行 `qiu-test manual current --json` 或 MCP `get_current_manual`，找出現有手測。MCP 沒有新工具時直接用 CLI。不要把局域網上的測試機當成業務伺服器，不索取帳密、不猜 IP、不用 SSH、直接改資料庫或另開自動驗收。不要重啟、切換工作區、聚焦視窗或清除資料。
+2. 僅在明確要求啟動且 `state=none` 時，從登記的專案根目錄用 `qiu-test manual latest --wait --json` 或 `start_manual_latest`，核對版本、`persistent`、`RUNNING`、`READY`、心跳與期限。沿用個人離線長期資料。只有明確要求預覽未提交程式才用拋棄式 `run --suite manual`。只有啟動會話可續時或結束。
+3. 查詢、說資料空白或啟動手測都不代表同意寫入。只有維護者明確要求補資料且 `state=ready` 才規劃。這代表唯一的長期視窗已回報個人離線工作區指紋。剛啟動可等兩次心跳再查。遇到 `none`、`ambiguous`、`blocked`、工作區不明或舊版本，說明原因，保留現場。若「模組」可能指「模具」，只釐清有歧義的業務類別。
+4. 用回傳的 `jobId`、`target` 執行 `qiu-test manual plan <jobId> --target <target> --counts '{"customers":1,"molds":10,"products":10,"styles":10,"tasks":10}' --json` 或 `plan_demo_data`。此例為客戶、模具、產品、款式、任務；只列獲准的類別，每類 1–20 筆。模具和產品需要模擬客戶，缺少時先確認是否增加。數量為固定模擬編號要補齊的總數，保留既有資料，重跑不重複新增。
+5. 預覽僅列目標和範圍。向維護者說明並取得該批次一次性確認後，五分鐘內執行 `qiu-test manual seed <planId> --confirm --json` 或 `seed_demo_data({planId, confirm:true})`。工作或目標改變時停下重新辨識。核對 `done`、`created` 與 `existing` 逐類回報，不能把排隊當成成功。逾時先查 `manual current` 的 `lastSeed`，狀態未明不可重送。失敗可能已部分新增，保留資料並重新核對。
+
+控制端只接受本機已驗證用戶端。辨識和填充可跨 AI 會話，不授予停止或續時的擁有者權限。計畫綁定工作與個人離線工作區，確認一次即失效。常駐視窗透過原有雙向 TLS 心跳接收限定類別和數量，同時只執行一筆，結果只回報編號、狀態與數量。工作器核對 Electron 主程序和頁面的受管理本機連線、離線身分與工作區，僅透過該視窗的回環業務 API 建立並回讀。編號使用 `QTDEMO-`，衝突或身份變更時停止，不覆寫、不刪除。恢復版、拋棄式預覽、升級演練和自動驗收不開放填充。
+
+舊視窗仍在使用時，`manual current` 可唯讀辨識並回報 `controller-upgrade-pending`。首次安裝此功能用 `.venv/bin/python deployment/activate_when_idle.py` 等待排程清空，重載 Buildbot 和 API，下一次啟動才載入新工作器。以 `QIUTEST_DEMO_PROJECT=/絕對路徑/qiuge-helper npx playwright test e2e/demo.spec.ts` 在隔離資料庫和真實本機後端驗證。此測試模擬 Electron IPC，不連接使用中的桌面。
+
 ### 長期資料與升級
 
 Windows 使用者的 `%LOCALAPPDATA%\QiuTest\manual\qiuge-helper` 由單一程序鎖定。固定子目錄 `qiuge-electron-e2e-qiutest1` 保留 SQLite、工作區、上傳檔案、文件、語言與瀏覽器設定。沿用測試程式的回環網路限制，請勿使用正式帳號。另存到外部路徑的檔案不在此備份內。
@@ -96,7 +110,7 @@ Windows 快取最近一份壓縮快照、執行環境和唯讀依賴包，執行
 
 ## 介面和部署
 
-CLI 和 stdio MCP 共用 `127.0.0.1:7422` 的本機 REST API，必須持有本機權杖。MCP 提供 `start_session`、`finish_session`、`list_devices`、`get_device_status`、`create_snapshot`、`run_test`、`get_job_status`、`get_test_report`、`get_failure_evidence`、`cancel_job`、`retry_test`、`start_manual_latest`、`extend_manual`、`stop_manual`。用戶端可執行 Node 24 加上本倉庫 `mcp-server/index.ts` 的絕對路徑。用戶端自己的工作區信任與工具審批仍有效。
+CLI 和 stdio MCP 共用 `127.0.0.1:7422` 的本機 REST API，必須持有本機權杖。MCP 提供 `start_session`、`finish_session`、`list_devices`、`get_device_status`、`create_snapshot`、`run_test`、`get_job_status`、`get_test_report`、`get_failure_evidence`、`cancel_job`、`retry_test`、`start_manual_latest`、`get_current_manual`、`plan_demo_data`、`seed_demo_data`、`extend_manual`、`stop_manual`。用戶端可執行 Node 24 加上本倉庫 `mcp-server/index.ts` 的絕對路徑。用戶端自己的工作區信任與工具審批仍有效。
 
 Mac 使用 Node 24.14、uv、Git、Chrome。Windows 使用 x64、已登入的非提升權限工作階段及 Chrome。兩台裝置應保留相同的區域網路位址。新的控制端從本倉庫執行以下命令，現有控制端不要重新初始化。
 

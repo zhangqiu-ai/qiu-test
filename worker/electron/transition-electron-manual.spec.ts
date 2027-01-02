@@ -11,6 +11,8 @@ import {
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { launchNormalElectron } from "./fixtures/transition-electron";
+import { manualBridge } from "./manual-bridge";
+import { demoTarget, seedDemo } from "./manual-demo";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
@@ -170,6 +172,8 @@ test("leave the isolated Windows desktop open for manual use", async () => {
   const dir = process.env.QIUTEST_MANUAL_DIR;
   if (!dir || !path.isAbsolute(dir)) throw new Error("Missing manual session");
   const rehearsal = rehearsalProfile();
+  const demoKey = process.env.QIUTEST_DEMO_KEY;
+  delete process.env.QIUTEST_DEMO_KEY;
   const desktop = await launchNormalElectron({ outputDir: dir });
   try {
     const runtime = await desktop.app.evaluate(({ app }) => ({
@@ -226,6 +230,16 @@ test("leave the isolated Windows desktop open for manual use", async () => {
         },
       );
 
+    const stopped = () => closed || crashed || existsSync(path.join(dir, "stop"));
+    const poll = demoKey && !rehearsal && process.env.QIUTEST_PROFILE_ROOT
+      ? manualBridge(
+          dir,
+          demoKey,
+          () => demoTarget(desktop.page),
+          (target, counts) => seedDemo(desktop.page, target, counts),
+          stopped,
+        )
+      : undefined;
     const ready = path.join(dir, "ready.json");
     await writeFile(
       ready + ".tmp",
@@ -233,7 +247,8 @@ test("leave the isolated Windows desktop open for manual use", async () => {
     );
     await rename(ready + ".tmp", ready);
     let notified = false;
-    while (!closed && !crashed && !existsSync(path.join(dir, "stop"))) {
+    while (!stopped()) {
+      void poll?.();
       if (!notified && existsSync(path.join(dir, "update-available"))) {
         notified = true;
         void desktop.app

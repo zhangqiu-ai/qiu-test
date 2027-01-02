@@ -11,7 +11,7 @@ import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createApi } from '../controller/api.ts'
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, persistent = false) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'qiu-api-')))
   const project = join(home, 'project')
   writeFileSync(join(home, 'api.token'), 'fixture\n')
@@ -41,6 +41,7 @@ async function fixture(t: TestContext) {
   const id = randomUUID()
   const workspaceRoot = join(home, 'worktrees', id)
   git('worktree', 'add', '-b', 'qiutest/' + id, workspaceRoot)
+  if (persistent) git('update-ref', 'refs/qiutest/manual/' + id, commit)
   const key = '1'.repeat(64)
   let fingerprint = 'b'.repeat(64)
   let clock = Date.now()
@@ -83,6 +84,7 @@ async function fixture(t: TestContext) {
     server = createApi(adapter, {
       home,
       snapshot,
+      ...(persistent ? { developmentTip: async () => commit } : {}),
       manualLink: async (_home, pulse) => {
         beat = pulse
         return () => {
@@ -127,7 +129,9 @@ async function fixture(t: TestContext) {
     rmSync(home, { recursive: true, force: true })
   })
   await start()
-  const inputSession = { workspaceRoot, taskId: 'test', mode: 'task' }
+  const inputSession = persistent
+    ? { workspaceRoot, taskId: 'manual-' + id, mode: 'integration' }
+    : { workspaceRoot, taskId: 'test', mode: 'task' }
   await call('/sessions', inputSession)
   return {
     heartbeat: (body: unknown) => beat!(body),
@@ -489,4 +493,98 @@ test('manual expiry cannot become an automated pass or a post-merge suite', asyn
   await f.start()
   assert.equal((await f.terminal(job.id)).status, 'ERROR')
   assert.deepEqual((await f.call('/sessions/suites')).suites, [])
+})
+
+test('manual demo discovery and single-use confirmation stay bound to the offline desktop', async (t) => {
+  const f = await fixture(t, true)
+  const current = () => f.call('/manual/current')
+  assert.deepEqual(await current(), { state: 'none' })
+  const job = await f.call('/jobs', { platform: 'windows', suite: 'manual' })
+  const target = '3'.repeat(64)
+  const pulse = {
+    job: job.id,
+    commit: job.commit,
+    sourceDigest: job.sourceDigest,
+    sha256: job.sha256,
+    pid: 42,
+    version: '1',
+    interactive: true,
+    native: 'FlaUI.UIA3',
+    handleVerified: true,
+    profile: { previousCommit: null, resumed: false, backupCount: 0 },
+  }
+  const counts = { customers: 1, molds: 10 }
+  const input = { jobId: job.id, target, counts }
+  const preview = () => f.call('/manual/plan', input)
+  f.heartbeat(pulse)
+  assert.equal((await current()).state, 'blocked')
+  await f.call('/manual/plan', input, 409)
+  const beat = { ...pulse, demoTarget: target }
+  f.heartbeat(beat)
+  assert.equal((await current()).state, 'ready')
+  for (const invalid of [{}, { random: 1 }, { molds: 1.5 }, { customers: 0 }, { styles: 21 }])
+    await f.call('/manual/plan', { ...input, counts: invalid }, 400)
+  await f.call('/manual/plan', { ...input, jobId: randomUUID() }, 409)
+  const changed = await preview()
+  assert.equal(f.heartbeat({ ...beat, demoTarget: '4'.repeat(64) }).demo, undefined)
+  await f.call('/manual/seed', { planId: changed.planId, confirm: true }, 409)
+  f.heartbeat(beat)
+  const expired = await preview()
+  f.expire(6)
+  assert.equal((await current()).state, 'blocked')
+  f.heartbeat(beat)
+  await f.call('/manual/seed', { planId: expired.planId, confirm: true }, 409)
+  const a = await preview(),
+    b = await preview()
+  const confirm = { planId: a.planId, confirm: true }
+  await f.call('/manual/seed', { ...confirm, confirm: false }, 400)
+  await f.call('/manual/seed', { ...confirm, counts: { customers: 2 } }, 400)
+  assert.equal(f.heartbeat(beat).demo, undefined)
+  const pending = await f.call('/manual/seed', confirm)
+  await f.call('/manual/seed', confirm, 409)
+  await f.call('/manual/seed', { ...confirm, planId: b.planId }, 409)
+  await f.call('/manual/plan', input, 409)
+  assert.deepEqual(f.heartbeat(beat).demo, { id: pending.id, target, counts })
+  assert.equal(f.heartbeat(beat).demo, undefined)
+  const result = {
+    id: pending.id,
+    status: 'done',
+    created: { customers: 0, molds: 9 },
+    existing: { customers: 1, molds: 1 },
+  }
+  f.heartbeat({ ...beat, demoResult: { ...result, id: randomUUID() } })
+  assert.equal((await current()).lastSeed.status, 'pending')
+  f.heartbeat({ ...beat, demoResult: result })
+  assert.deepEqual((await current()).lastSeed, result)
+  const next = await preview()
+  const sent = await f.call('/manual/seed', { planId: next.planId, confirm: true })
+  assert.equal(f.heartbeat({ ...beat, demoResult: result }).demo?.id, sent.id)
+  f.heartbeat({ ...beat, demoResult: { ...result, id: sent.id, created: { customers: 0, molds: 8 } } })
+  assert.equal((await current()).lastSeed.status, 'failed')
+  await f.call('/jobs/' + job.id + '/stop', {})
+  assert.equal((await current()).state, 'blocked')
+  await f.call('/manual/plan', input, 409)
+})
+
+test('temporary desktop cannot enable demo writes by claiming a target', async (t) => {
+  const f = await fixture(t)
+  const job = await f.call('/jobs', { platform: 'windows', suite: 'manual' })
+  const target = '7'.repeat(64)
+  const reply = f.heartbeat({
+    job: job.id,
+    commit: job.commit,
+    sourceDigest: job.sourceDigest,
+    sha256: job.sha256,
+    pid: 42,
+    version: '1',
+    interactive: true,
+    native: 'FlaUI.UIA3',
+    handleVerified: true,
+    demoTarget: target,
+  })
+  assert.equal(reply.demo, undefined)
+  const current = await f.call('/manual/current')
+  assert.equal(current.state, 'blocked')
+  assert.equal(current.target, undefined)
+  await f.call('/manual/plan', { jobId: job.id, target, counts: { tasks: 1 } }, 409)
 })

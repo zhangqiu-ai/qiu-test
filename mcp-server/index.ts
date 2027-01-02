@@ -2,7 +2,19 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { api, manualLatest, jobPattern, platforms, runError, snapshotPattern, suites } from '../cli/index.ts'
+import { planInput, seedInput } from '../controller/demo.ts'
+import {
+  api,
+  currentManual,
+  previewDemo,
+  seedDemo,
+  manualLatest,
+  jobPattern,
+  platforms,
+  runError,
+  snapshotPattern,
+  suites,
+} from '../cli/index.ts'
 
 function result(data: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(data) }] }
@@ -69,6 +81,34 @@ export function createServer() {
     async ({ workspaceRoot }) => result(await api.snapshot(workspaceRoot)),
   )
 
+  server.registerTool(
+    'get_current_manual',
+    {
+      description:
+        'First step for Qiuge Windows manual testing or demo data. Find the existing desktop without starting, updating or interrupting it. Only ready permits a preview.',
+      annotations: { readOnlyHint: true },
+    },
+    async () => result(await currentManual()),
+  )
+  server.registerTool(
+    'plan_demo_data',
+    {
+      description:
+        'Preview only. Use the current manual jobId and target. Specify 1-20 each for requested customers, molds, products, styles or tasks. Existing demo slots are preserved. Confirm the scope before writing.',
+      inputSchema: planInput.shape,
+    },
+    async (input) => result(await previewDemo(input)),
+  )
+  server.registerTool(
+    'seed_demo_data',
+    {
+      description:
+        'Only after explicit user confirmation of this preview. Append missing demo rows via the active personal offline workspace, then verify. Never use for production, a temporary run or discovery.',
+      inputSchema: seedInput.shape,
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (input) => result(await seedDemo(input)),
+  )
   server.registerTool(
     'start_manual_latest',
     {

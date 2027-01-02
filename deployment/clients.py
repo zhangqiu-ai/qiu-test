@@ -22,7 +22,12 @@ const client = new Client({name:'QiuTest-config-check',version:'1.0.0'})
 try {
   await client.connect(new StdioClientTransport({command,args}))
   const tools = (await client.listTools()).tools
-  for (const name of ['start_session','finish_session','run_test','create_snapshot','extend_manual','stop_manual','start_manual_latest']) assert(tools.some(t=>t.name===name))
+  for (const name of ['start_session','finish_session','run_test','create_snapshot','extend_manual','stop_manual','start_manual_latest','get_current_manual','plan_demo_data','seed_demo_data']) assert(tools.some(t=>t.name===name))
+  const manual = await client.callTool({name:'get_current_manual',arguments:{}})
+  assert(!manual.isError)
+  const {state,storage,phase,reason} = JSON.parse(manual.content[0].text)
+  assert(['none','ambiguous','blocked','ready'].includes(state))
+  console.log(name,'manual discovery',state,storage ?? '',phase ?? '',reason ?? '')
   const suites = tools.find(t=>t.name==='run_test').inputSchema.properties.suite.enum
   for (const suite of ['native','lan','electron','manual']) assert(suites.includes(suite))
   const result = await client.callTool({name:'list_devices',arguments:{}})

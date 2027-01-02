@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync } from 'node:fs'
 import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { manualBridge } from '../worker/electron/manual-bridge.ts'
 import { manualProfileRoot, migrateManualProfile } from '../worker/electron/manual-profile.ts'
 
 const profile = 'qiuge-electron-e2e-qiutest1'
@@ -94,4 +97,81 @@ test('failures propagate before handoff, linked or empty files cannot be migrate
     /migration failed/,
   )
   assert.equal(await readFile(personal, 'utf8'), 'original')
+})
+
+test('the Python supervisor and Electron fixture share a single-use, workspace-bound channel', async (t) => {
+  const { worker } = await workspace(t)
+  const inbox = join(worker, 'demo-request')
+  const result = join(worker, 'demo-result.json')
+  const target = 'a'.repeat(64)
+  const counts = { tasks: 2 }
+  let current: string | undefined = target
+  let writes = 0
+  const poll = manualBridge(
+    worker,
+    'fixture-key',
+    async () => current,
+    async (expected, requested) => {
+      writes++
+      assert.equal(expected, target)
+      assert.deepEqual(requested, counts)
+      if (writes > 1) throw Error('private application detail')
+      return { created: { tasks: 1 }, existing: { tasks: 1 } }
+    },
+    () => false,
+  )
+  await poll()
+  const send = (id: string) => {
+    execFileSync(
+      process.env.QIUTEST_PYTHON || 'python3',
+      [
+        '-I',
+        '-c',
+        `
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from manual import DemoBridge
+bridge = DemoBridge(Path.cwd(), 'fixture-key')
+target = bridge.report()['demoTarget']
+bridge.dispatch(dict(id=sys.argv[2], target=target, counts={'tasks':2}))
+`,
+        fileURLToPath(new URL('../worker', import.meta.url)),
+        id,
+      ],
+      { cwd: worker },
+    )
+  }
+  const first = randomUUID()
+  send(first)
+  const signed = await readFile(inbox, 'utf8')
+  await writeFile(inbox, signed.replace('"tasks":2', '"tasks":9'))
+  await poll()
+  assert.equal(writes, 0)
+  await writeFile(inbox, signed)
+  await Promise.all([poll(), poll()])
+  await poll()
+  assert.deepEqual(JSON.parse(await readFile(result, 'utf8')), {
+    id: first,
+    status: 'done',
+    created: { tasks: 1 },
+    existing: { tasks: 1 },
+  })
+  await writeFile(inbox, signed)
+  await poll()
+  assert.equal(writes, 1)
+  const changed = randomUUID()
+  send(changed)
+  current = undefined
+  await poll()
+  await poll()
+  assert.equal(writes, 1)
+  assert.deepEqual(JSON.parse(await readFile(result, 'utf8')), { id: changed, status: 'failed' })
+  current = target
+  const failed = randomUUID()
+  send(failed)
+  await poll()
+  await poll()
+  assert.equal(writes, 2)
+  assert.deepEqual(JSON.parse(await readFile(result, 'utf8')), { id: failed, status: 'failed' })
 })

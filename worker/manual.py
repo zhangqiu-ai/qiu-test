@@ -1,6 +1,7 @@
 """Hold a validated, isolated Electron window until the controller lease ends."""
 from http.client import HTTPSConnection, HTTPException
 from ipaddress import IPv4Address
+import hmac
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import ssl
 import subprocess
 import sys
 from threading import Thread
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
 MAX_SECONDS = 8 * 3600
 TAIL = 512 * 1024
@@ -55,7 +56,77 @@ def read_window(path):
     return window
 
 
-def supervise(proc, folder, identity, pulse):
+def valid_counts(data, minimum):
+    return (isinstance(data, dict) and bool(data) and
+            data.keys() <= {'customers', 'molds', 'products', 'styles', 'tasks'} and
+            all(type(n) is int and minimum <= n <= 20 for n in data.values()))
+
+
+class DemoBridge:
+    """Only the persistent, current-version fixture receives signed, single-use requests."""
+
+    def __init__(self, folder, key):
+        self.folder = folder
+        self.key = key
+        self.seen = set()
+        self.target = self.pending = self.result = None
+
+    def read(self, name):
+        path = self.folder/name
+        try:
+            with path.open('rb') as f:
+                if name == 'demo-target.json' and not 0 <= time() - os.fstat(f.fileno()).st_mtime < 24:
+                    return None
+                data = f.read(1025)
+                if len(data) <= 1024:
+                    return json.loads(data)
+        except (ValueError, OSError, RecursionError):
+            pass
+        return None
+
+    def report(self):
+        target = self.read('demo-target.json')
+        self.target = target if isinstance(target, str) and re.fullmatch('[0-9a-f]{64}', target) else None
+        data = {'demoTarget': self.target} if self.target else {}
+        if self.pending:
+            report = self.read('demo-result.json')
+            if isinstance(report, dict) and report.get('id') == self.pending['id']:
+                counts = self.pending['counts']
+                self.result = {'id': self.pending['id'], 'status': 'failed'}
+                if (report.get('status') == 'done' and
+                        all(valid_counts(report.get(name), 0) and report[name].keys() == counts.keys()
+                            for name in ('created', 'existing')) and
+                        all(report['created'][k] + report['existing'][k] == n for k, n in counts.items())):
+                    self.result.update(status='done', created=report['created'], existing=report['existing'])
+                self.pending = None
+        if self.result:
+            data['demoResult'] = self.result
+        return data
+
+    def dispatch(self, request):
+        if self.pending or not isinstance(request, dict):
+            return
+        uid = request.get('id')
+        if (not isinstance(uid, str) or not re.fullmatch('[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', uid)
+                or uid in self.seen):
+            return
+        self.seen.add(uid)
+        if (self.target and set(request) == {'id', 'target', 'counts'} and
+                request['target'] == self.target and valid_counts(request['counts'], 1)):
+            body = json.dumps(dict(**request, expires=int(time() * 1000) + 15000), separators=(',', ':'))
+            signature = hmac.digest(self.key.encode(), body.encode(), 'sha256').hex()
+            temp = self.folder/'demo-request.tmp'
+            try:
+                temp.write_bytes((signature + '\n' + body).encode('ascii'))
+                temp.replace(self.folder/'demo-request')
+                self.pending = request
+                return
+            except OSError:
+                pass
+        self.result = {'id': uid, 'status': 'failed'}
+
+
+def supervise(proc, folder, identity, pulse, demo=None):
     startup = monotonic() + 420
     window = deadline = closing = reason = None
     next_pulse = 0
@@ -78,7 +149,7 @@ def supervise(proc, folder, identity, pulse):
             reason = 'expired'
         elif now >= next_pulse:
             try:
-                reply = pulse({**identity, **window})
+                reply = pulse({**identity, **window, **(demo.report() if demo else {})})
                 seconds = reply['remainingSeconds']
                 if (reply['action'] not in ('hold', 'stop') or type(seconds) is not int or
                         not 0 <= seconds <= MAX_SECONDS or not isinstance(reply['expiresAt'], str)):
@@ -99,6 +170,8 @@ def supervise(proc, folder, identity, pulse):
                     reason = 'expired'
                 elif reply['action'] == 'stop':
                     reason = 'stopped'
+                elif demo and deadline - monotonic() > 120:
+                    demo.dispatch(reply.get('demo'))
         if reason and closing is None:
             (folder/'stop').touch()
             closing = monotonic() + 45
@@ -159,6 +232,10 @@ def launch(command, dest, home, env, evidence, sanitized, identity, pulse):
     folder = home/'manual'
     folder.mkdir()
     env['QIUTEST_MANUAL_DIR'] = str(folder)
+    demo = None
+    if os.environ.get('QIUTEST_PROFILE_MODE') == 'persistent' and env.get('QIUTEST_PROFILE_ROOT'):
+        env['QIUTEST_DEMO_KEY'] = os.urandom(32).hex()
+        demo = DemoBridge(folder, env['QIUTEST_DEMO_KEY'])
     tail = bytearray()
 
     def drain(pipe):
@@ -171,7 +248,7 @@ def launch(command, dest, home, env, evidence, sanitized, identity, pulse):
         reader = Thread(target=drain, args=(proc.stdout,), daemon=True)
         reader.start()
         try:
-            result = supervise(proc, folder, identity, pulse)
+            result = supervise(proc, folder, identity, pulse, demo)
         except Exception as error:
             print('Manual session failed: '+type(error).__name__, flush=True)
             (folder/'stop').touch()

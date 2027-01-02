@@ -171,13 +171,16 @@ test('MCP exposes only registered actions and uses the same REST client', async 
     'create_snapshot',
     'extend_manual',
     'finish_session',
+    'get_current_manual',
     'get_device_status',
     'get_failure_evidence',
     'get_job_status',
     'get_test_report',
     'list_devices',
+    'plan_demo_data',
     'retry_test',
     'run_test',
+    'seed_demo_data',
     'start_manual_latest',
     'start_session',
     'stop_manual',
@@ -222,4 +225,56 @@ test('MCP exposes only registered actions and uses the same REST client', async 
     ...Array(2).fill(['POST', '/jobs', { platform: 'windows', suite: 'lan', snapshotId: 'SNAP-1' }]),
     ...Array(2).fill(['POST', '/jobs', { platform: 'windows', suite: 'manual', snapshotId: 'SNAP-1' }]),
   ])
+})
+
+test('CLI and MCP separate discovery, preview and explicit confirmation', async (t) => {
+  const target = '1'.repeat(64)
+  const counts = { tasks: 10 }
+  const preview = { jobId: id, target, counts }
+  const calls = await mockApi(t, { response: { state: 'ready', ...preview } })
+  assert.equal((await execute(['manual', 'current'])).code, 0)
+  await execute(['manual', 'plan', id, '--target', target, '--counts', JSON.stringify(counts)])
+  await assert.rejects(execute(['manual', 'seed', id]))
+  await assert.rejects(execute(['manual', 'plan', id, '--target', target, '--counts', '{"tasks":100}']))
+  await assert.rejects(execute(['manual', 'current', '--confirm']))
+  const client = new Client({ name: 'demo', version: '1' })
+  const server = createServer()
+  const [a, b] = InMemoryTransport.createLinkedPair()
+  t.after(async () => {
+    await client.close()
+    await server.close()
+  })
+  await server.connect(b)
+  await client.connect(a)
+  await client.callTool({ name: 'get_current_manual', arguments: {} })
+  await client.callTool({ name: 'plan_demo_data', arguments: preview })
+  assert.equal(
+    (await client.callTool({ name: 'seed_demo_data', arguments: { planId: id, confirm: false } })).isError,
+    true,
+  )
+  assert.deepEqual(calls, [
+    ['GET', '/manual/current', null],
+    ['POST', '/manual/plan', preview],
+    ['GET', '/manual/current', null],
+    ['POST', '/manual/plan', preview],
+  ])
+})
+
+test('manual seed waits for its own verified result and rejects a missing acknowledgement', async (t) => {
+  const done = { id, status: 'done', created: { tasks: 1 }, existing: { tasks: 2 } }
+  const response = { jobId: id, id, lastSeed: done }
+  const calls = await mockApi(t, { response })
+  const command = ['manual', 'seed', id, '--confirm']
+  assert.deepEqual(await execute(command), { data: done, code: 0 })
+  assert.deepEqual(calls, [
+    ['POST', '/manual/seed', { planId: id, confirm: true }],
+    ['GET', '/manual/current', null],
+  ])
+  response.lastSeed = { ...done, id: 'other' }
+  await assert.rejects(execute(command), /Do not resubmit/)
+  response.lastSeed = { ...done, status: 'failed' }
+  await assert.rejects(execute(command), /Partial additions/)
+  await writeFile(join(process.env.QIUTEST_HOME!, 'activating'), '')
+  await assert.rejects(execute(command), /activation in progress/)
+  await execute(['manual', 'current'])
 })

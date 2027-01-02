@@ -79,6 +79,9 @@ except TimeoutError: pass
 else: raise AssertionError('Expected startup timeout')
 assert 20 <= now <= 22
 now = 0
+# Simulate every 8s renewal without 32 idle filesystem polls per heartbeat.
+# Keep the final quarter-second tick so the lease must still expire on time.
+manual.sleep = lambda seconds: advance(8 if now < manual.MAX_SECONDS else seconds)
 assert manual.supervise(proc, folder, identity, lambda _: reply(manual.MAX_SECONDS))['reason'] == 'expired'
 assert manual.MAX_SECONDS <= now < manual.MAX_SECONDS + 1
 `)
@@ -108,4 +111,101 @@ with zipfile.ZipFile(io.BytesIO(),'w') as evidence:
         assert len(data) <= manual.TAIL and b'private-text' not in data
     assert b'[hidden]' in evidence.read('playwright.log')
 `)
+})
+
+test('manual supervisor delivers one request and returns only verified totals', async (t) => {
+  await fixture(
+    t,
+    `
+import hmac
+target = 'd' * 64
+(folder/'demo-target.json').write_text(json.dumps(target))
+demo = manual.DemoBridge(folder, 'session-key')
+request = dict(id='11111111-1111-4111-8111-111111111111', target=target, counts={'tasks':10, 'molds':1})
+result = dict(id=request['id'], status='done', created={'tasks':8,'molds':1}, existing={'tasks':2,'molds':0})
+inbox = folder/'demo-request'
+def pulse(payload):
+    assert payload['demoTarget'] == target
+    if now == 0:
+        assert 'demoResult' not in payload
+    elif now == 8:
+        signature, body = inbox.read_bytes().split(b'\\n')
+        assert hmac.digest(b'session-key', body, 'sha256').hex() == signature.decode()
+        data = json.loads(body)
+        assert data.pop('expires') > 0 and data == request
+        inbox.unlink()
+        (folder/'demo-result.json').write_text(json.dumps(dict(**result, private='not sent')))
+    else:
+        assert not inbox.exists()
+        assert payload == {**identity, **window, 'demoTarget':target, 'demoResult':result}
+        if now >= 24: return reply(240, 'stop')
+    return dict(**reply(240), demo=request)
+assert manual.supervise(proc, folder, identity, pulse, demo)['reason'] == 'stopped'
+assert not inbox.exists()
+`,
+  )
+})
+
+test('reject stale and malformed demo requests, overlapping writes and mismatched reports', async (t) => {
+  await fixture(
+    t,
+    `
+import os, uuid
+target = 'a' * 64
+path = folder/'demo-target.json'
+inbox = folder/'demo-request'
+path.write_text(json.dumps(target))
+os.utime(path, (1, 1))
+demo = manual.DemoBridge(folder, 'session-key')
+def make(**kwargs):
+    return dict(dict(id=str(uuid.uuid4()), target=target, counts={'tasks':2}), **kwargs)
+assert demo.report() == {}
+demo.dispatch(make())
+assert not inbox.exists()
+for value in [b'{',b'"plain-text"',b'0'*1025]:
+    path.write_bytes(value)
+    assert 'demoTarget' not in demo.report()
+path.write_text(json.dumps(target))
+assert demo.report()['demoTarget'] == target
+for req in [make(target='b'*64), make(arbitrary='x'), make(id='invalid'), make(counts={}),
+            make(counts={'tasks':True}), make(counts={'tasks':0}), make(counts={'products':21}),
+            make(counts={'unexpected':1})]:
+    demo.dispatch(req)
+    assert not inbox.exists()
+req = make()
+demo.dispatch(req)
+assert inbox.exists()
+inbox.unlink()
+demo.dispatch(make())
+assert not inbox.exists()
+(folder/'demo-result.json').write_text(json.dumps(dict(id=req['id'],status='done',
+    created={'tasks':1},existing={'tasks':0})))
+assert demo.report()['demoResult'] == {'id':req['id'], 'status':'failed'}
+demo.dispatch(req)
+assert not inbox.exists()
+demo.dispatch(make())
+assert inbox.exists()
+`,
+  )
+})
+
+test('no demo during lease expiry, stop or an unconfigured launch', async (t) => {
+  await fixture(
+    t,
+    `
+import uuid
+target = 'a'*64
+(folder/'demo-target.json').write_text(json.dumps(target))
+for enabled, seconds, action in ((True,120,'hold'), (True,300,'stop'), (False,300,'hold')):
+    demo = manual.DemoBridge(folder, 'session-key') if enabled else None
+    def pulse(payload):
+        assert ('demoTarget' in payload) == enabled
+        if now > 0: return reply(0)
+        return dict(**reply(seconds,action), demo=dict(id=str(uuid.uuid4()),target=target,counts={'tasks':1}))
+    manual.supervise(proc, folder, identity, pulse, demo)
+    assert not (folder/'demo-request').exists()
+    (folder/'stop').unlink()
+    now = 0
+`,
+  )
 })

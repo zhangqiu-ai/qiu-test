@@ -1,3 +1,4 @@
+import { advanceSeed, demoResult, target, type DemoCommand, type Seed } from './demo.ts'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:https'
 import { join } from 'node:path'
@@ -20,6 +21,8 @@ const profile = z
   .refine((p) => p.resumed === Boolean(p.previousCommit))
 const heartbeat = z
   .object({
+    demoTarget: target.optional(),
+    demoResult: demoResult.optional(),
     profile: profile.optional(),
     job: z.string().uuid(),
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
@@ -33,6 +36,8 @@ const heartbeat = z
   })
   .strict()
 export type Manual = {
+  demoTarget?: string
+  seed?: Seed
   storage?: 'persistent' | 'temporary' | 'seed' | 'verify'
   profile?: z.infer<typeof profile>
   availableCommit?: string
@@ -51,6 +56,7 @@ export type Manual = {
 }
 type Identity = { id: string; sha256: string; commit?: string; sourceDigest?: string; manual?: Manual }
 type Reply = {
+  demo?: DemoCommand
   updateAvailable?: boolean
   action: 'hold' | 'stop'
   remainingSeconds: number
@@ -61,7 +67,7 @@ export type Pulse = (data: unknown) => Reply
 export function receive(job: Identity, data: unknown, now: number): { state: Manual; reply: Reply } {
   const result = heartbeat.safeParse(data)
   if (!result.success) throw new HttpError(400, 'Invalid manual heartbeat')
-  const { job: id, sha256, commit, sourceDigest, ...details } = result.data
+  const { job: id, sha256, commit, sourceDigest, demoTarget, demoResult: outcome, ...details } = result.data
   const before = job.manual
   if (
     !before ||
@@ -86,14 +92,26 @@ export function receive(job: Identity, data: unknown, now: number): { state: Man
   const state: Manual = {
     ...before,
     ...details,
+    demoTarget: before.storage === 'persistent' && !stop ? demoTarget : undefined,
     phase: stop ? 'STOPPING' : 'READY',
     readyAt: before.readyAt ?? iso(now),
     expiresAt,
     lastSeen: iso(now),
   }
+  let demo: DemoCommand | undefined
+  if (before.seed) {
+    state.seed = { ...before.seed }
+    demo = advanceSeed(
+      state.seed,
+      Date.parse(expiresAt) > now + 120000 ? state.demoTarget : undefined,
+      outcome,
+      now,
+    )
+  }
   return {
     state,
     reply: {
+      ...(demo ? { demo } : {}),
       ...(before.availableCommit ? { updateAvailable: true } : {}),
       action: stop ? 'stop' : 'hold',
       remainingSeconds: Math.max(0, Math.ceil((Date.parse(expiresAt) - now) / 1000)),

@@ -3,7 +3,8 @@ import { start, startLatest, finish as release } from './worktree.ts'
 import { headers, openClaim, clearClaim, type Open } from './claims.ts'
 import type { Manual } from '../controller/manual.ts'
 import type { Session } from '../controller/sessions.ts'
-import { readFile } from 'node:fs/promises'
+import { discover, planInput, seedInput, type Preview } from '../controller/demo.ts'
+import { stat, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -44,6 +45,16 @@ const terminal = new Set(['PASSED', 'FAILED', 'CANCELLED', 'ERROR', 'STALE', 'AR
 
 async function request<T>(path: string, body?: object, root?: string, key?: string): Promise<T> {
   const home = process.env.QIUTEST_HOME || join(homedir(), '.local/share/qiu-test')
+  if (
+    body &&
+    Date.now() -
+      (await stat(join(home, 'activating')).then(
+        (s) => s.mtimeMs,
+        () => 0,
+      )) <
+      90000
+  )
+    throw Error('QiuTest activation in progress. Retry shortly.')
   const token = (await readFile(join(home, 'api.token'), 'utf8')).trim()
   if (!token) throw new Error('Missing QiuTest API token')
   const response = await fetch('http://127.0.0.1:7422' + path, {
@@ -68,6 +79,43 @@ async function request<T>(path: string, body?: object, root?: string, key?: stri
 function jobPath(id: string) {
   if (!jobPattern.test(id)) throw new Error('Expected a job UUID')
   return '/jobs/' + id
+}
+
+export async function currentManual(): Promise<ReturnType<typeof discover>> {
+  try {
+    return await request('/manual/current')
+  } catch (error) {
+    // Older controllers keep their active windows. Discovery is read-only until idle activation.
+    if (!(error instanceof Error) || error.message !== 'QiuTest HTTP 404 Unknown endpoint') throw error
+    const { jobs } = await request<{ jobs: Parameters<typeof discover>[0] }>('/jobs')
+    const result = discover(jobs, Date.now(), true)
+    if (result.state === 'none' && jobs.length === 50)
+      throw Error('Older controller may have truncated the job list. Cannot confirm absence.')
+    return result
+  }
+}
+
+export function previewDemo(input: unknown) {
+  const plan = planInput.safeParse(input)
+  if (!plan.success) throw Error('Expected manual job, offline target and counts from 1 to 20')
+  return request<Preview>('/manual/plan', plan.data)
+}
+
+export async function seedDemo(input: unknown) {
+  const approval = seedInput.safeParse(input)
+  if (!approval.success) throw Error('Confirm a specific preview with --confirm')
+  const pending = await request<{ id: string; jobId: string }>('/manual/seed', approval.data)
+  for (let i = 0; i < 50; i++) {
+    const current = await currentManual()
+    if (!('jobId' in current) || current.jobId !== pending.jobId || current.lastSeed?.id !== pending.id) break
+    if (current.lastSeed.status === 'done') return current.lastSeed
+    if (current.lastSeed.status === 'failed')
+      throw Error(
+        'Demo verification failed. Partial additions are possible. Check manual current before replanning.',
+      )
+    await delay(2000)
+  }
+  throw Error('Unconfirmed demo request ' + pending.id + '. Check manual current. Do not resubmit.')
 }
 
 // The CLI and MCP server share one fixed local endpoint and the same allowed actions.
@@ -96,6 +144,10 @@ Source tests require a dedicated worktree. Run inside it or supply --workspace P
 qiu-test devices | snapshot | jobs
 qiu-test run [--platform windows|macos] [--suite probe|shortcuts|browser|electron|native|lan|manual] [--source snapshot | --snapshot ID] [--wait]
 qiu-test report ID | retry ID [--wait] | cancel ID
+qiu-test manual current
+qiu-test manual plan ID --target HASH --counts '{"customers":1,"molds":10,"products":10,"styles":10,"tasks":10}'
+qiu-test manual seed PLAN_ID --confirm
+Only after explicit approval: append missing demo rows in the verified persistent offline workspace.
 qiu-test manual latest|recover [--wait] [--workspace PROJECT]
 qiu-test manual status|extend|stop ID [--workspace PATH]
 manual recover only reopens the last verified version with its matching profile.
@@ -179,6 +231,9 @@ export async function execute(args: string[]) {
     allowPositionals: true,
     options: {
       workspace: { type: 'string' },
+      counts: { type: 'string' },
+      target: { type: 'string' },
+      confirm: { type: 'boolean' },
       apply: { type: 'boolean' },
       platform: { type: 'string' },
       suite: { type: 'string' },
@@ -195,7 +250,11 @@ export async function execute(args: string[]) {
   const needsId = ['start', 'integrate', 'report', 'retry', 'cancel', 'manual'].includes(command)
   const runOptions = [values.platform, values.suite, values.source, values.snapshot]
   if (
-    extra.length !== (command === 'manual' && !latest ? 1 : 0) ||
+    extra.length !== (command === 'manual' && !latest && id !== 'current' ? 1 : 0) ||
+    (values.confirm && !(command === 'manual' && id === 'seed')) ||
+    ((values.counts !== undefined || values.target !== undefined) &&
+      !(command === 'manual' && id === 'plan')) ||
+    (command === 'manual' && ['current', 'plan', 'seed'].includes(id) && root !== undefined) ||
     needsId !== (id !== undefined) ||
     (values.apply && command !== 'gc') ||
     (command === 'integrate' && (values.platform || values.source || values.snapshot || root)) ||
@@ -224,6 +283,18 @@ export async function execute(args: string[]) {
     case 'jobs':
       return { data: await api.jobs(), code: 0 }
     case 'manual': {
+      if (id === 'current') return { data: await currentManual(), code: 0 }
+      if (id === 'plan') {
+        let counts: unknown
+        try {
+          counts = JSON.parse(values.counts ?? '')
+        } catch {
+          throw Error('Expected --counts JSON object')
+        }
+        return { data: await previewDemo({ jobId: extra[0], target: values.target, counts }), code: 0 }
+      }
+      if (id === 'seed')
+        return { data: await seedDemo({ planId: extra[0], confirm: values.confirm }), code: 0 }
       if (latest) return manualLatest(root, !!values.wait, id === 'recover')
       const action = choice(id, ['status', 'extend', 'stop'] as const)
       const jobId = extra[0]
