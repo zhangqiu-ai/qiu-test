@@ -66,6 +66,16 @@ test('Buildbot success requires suite-specific Windows evidence and matching sna
   resources.job = id
   assert.equal(await status('native', { ...native, passed: false }), 'ERROR')
   assert.equal(await status('electron', electron), 'PASSED')
+  const manual = {
+    native: 'FlaUI.UIA3',
+    manualClosed: true,
+    reason: 'window-closed',
+    version: '0.4.69',
+    pid: 101,
+  }
+  assert.equal(await status('manual', manual), 'CLOSED')
+  assert.equal(await status('manual', { ...manual, reason: 'crashed' }), 'ERROR')
+  assert.equal(await status('manual', electron), 'ERROR')
   assert.equal(await status('electron', { ...electron, moldRestarted: false }), 'ERROR')
   assert.equal(await status('electron', electron, 'b'.repeat(64)), 'ERROR')
   assert.equal(await status('lan', lan), 'PASSED')

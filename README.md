@@ -34,14 +34,34 @@ qiu-test jobs
 | `browser` | 用 Playwright 在全新的 Chrome 環境執行離線測試頁，選取中文路徑的二進位檔、讀取內容，再下載並比對位元組。僅驗證測試環境 |
 | `native` | Windows 非提升權限工作階段，使用 FlaUI UIA3 在獨立 WinForms 視窗寫入、按下按鈕並核對回傳值。另記錄桌面鎖定及可互動狀態 |
 | `electron` | 僅限授權的 Windows 隔離測試建置。建立空白資料庫，啟動實際 Electron 主程序及本機服務，在個人離線模式透過 UI 建立客戶與模具，拖放中文路徑的 PNG，核對寫入、關閉與新程序讀回，並驗證圖片解碼。兩次透過 IPC 核對版本並用 FlaUI 核對視窗 |
+| `manual` | 僅依維護者要求，啟動獨立的 Windows Electron 個人離線桌面並留給人工操作。見[人工測試](#人工測試) |
 | `lan` | Mac 從同一份快照載入 FileAssistantHandler，執行掃描、上傳及下載。Windows 使用測試 FTP 端點，兩端核對中文檔名、位元組數與 SHA-256。測試替代了 Electron 外殼和設定儲存，不涵蓋兩個桌面 UI 自動探索 |
 
 以 `qiu-test snapshot --json` 取得快照 ID，分別用 `qiu-test run --platform macos --snapshot <ID> --wait` 和 `qiu-test run --platform windows --snapshot <ID> --wait` 測試相同內容。控制端核對已登記的 Git 倉庫、工作樹實體路徑、分支、會話憑證和任務。主目錄或未綁定的請求不能派發原始碼測試。收錄 Git 已追蹤與未忽略的新檔、刪除清單及二進位內容。排除符號連結、環境檔、憑證、個人設定、資料庫與建置快取。只登記可信任的工作區，檔名和私鑰標記過濾無法識別任意硬編碼機密。
 
 - `qiu-test report <工作 UUID> --json` 回傳狀態、步驟、實機回報和 [Buildbot 控制台](http://127.0.0.1:8010/) 詳情連結。瀏覽器、原生和 Electron 報告的 `evidence.archive` 指向 Mac 上的日誌 ZIP。失敗時附上可取得的截圖與 Trace。
-- `qiu-test cancel <工作 UUID>` 請求取消。以後續報告的終態為準。排程與執行合計逾 15 分鐘時標記錯誤並請求取消。
+- `qiu-test cancel <工作 UUID>` 請求取消。以後續報告的終態為準。一般工作扣除等候人工測試的時間後，排程與執行合計逾 15 分鐘時標記錯誤並請求取消。
 - `qiu-test retry <工作 UUID> --wait` 沿用原始快照。修復原始碼後應使用新的 `run`，避免重測舊內容。確認執行前的節點準備或檔案傳輸故障時，控制端在原期限內最多自動重派一次，保留首輪診斷。測試失敗、取消、逾時和不明狀態不觸發重派。成功退出碼為 0，等候後失敗、取消或錯誤為 1。
 - 回報前用本會話的 `report` 複核。只接受 `status=PASSED` 且 `freshness=CURRENT` 的原始碼驗收。HEAD 或收錄內容改變會令舊通過結果成為 `STALE`，重試舊快照會被拒絕。清單中未即時核對的歷史報告為 `UNCHECKED`，未帶會話查詢為 `ARCHIVED`；`executionStatus` 僅表示當時的執行結果。
+
+## 人工測試
+
+在 Mac 的秋哥助手倉庫執行。先確認 `win-01` 已登入並解鎖，保留同一個 Windows 桌面。沿用本次會話身分。
+
+```bash
+qiu-test manual latest --wait --json
+# 記下回傳的 id 和 workspaceRoot，以下命令各自獨立使用
+qiu-test manual status <id> --json
+qiu-test manual extend <id> --workspace <workspaceRoot> --json
+qiu-test manual stop <id> --workspace <workspaceRoot> --json
+```
+
+- `latest` 從本機 `feature/dev` 的已提交版本建立臨時整合工作樹。要手測本次未提交修改，在自己的任務工作樹執行 `qiu-test run --suite manual --wait --json`。這兩種模式都會凍結快照，前者結束後只回收確認乾淨且仍由本次擁有的臨時工作樹，後者保留開發工作樹。
+- Windows 忙碌時拒絕新的人工測試，保留原工作。從準備到完成清理，後續 Windows 自動工作以 `heldBy` 標示等候，之後按序派送凍結的輸入。Mac 繼續執行。只有同一會話可以續時或結束。
+- `PREPARING` 最多 15 分鐘。Playwright 核對獨立設定目錄和 IPC 版本，進入「个人离线使用」，FlaUI 核對同一程序的可見視窗與互動桌面。`--wait` 在 `RUNNING` 且 `manual.phase=READY` 時返回。此時直接在 Windows 操作。交付後不自動操作介面、錄影或截圖。實機每 8 秒透過雙向 TLS 連回控制端 7444 埠，核對工作識別、提交、快照與來源摘要；逾 35 秒未收到心跳顯示 `DISCONNECTED`。
+- 可操作後預留 2 小時。每次 `extend` 增加 1 小時，最多共 8 小時。斷線時 Windows 沿用最後確認的期限。按主視窗的 ×、執行 `stop` 或到期會結束，回收本次程序、資料庫與暫存檔。請先將要保留的檔案另行匯出到測試目錄之外。沿用 Electron 測試入口的網路限制，不使用正式帳號。
+- 結束後從原倉庫執行 `qiu-test report <id> --json`，核對結束原因、資源紀錄和建置日誌。啟動失敗時另保留可取得的限長診斷。`CLOSED` 表示已結束並確認回收，人工觀察另記，不能代替自動驗收，也不列入合併後重跑。
+- 可用 `QIUTEST_MANUAL_JOB=<id> QIUTEST_WORKSPACE=<workspaceRoot> npx playwright test e2e/manual.spec.ts --output=test-results/manual` 核對同一視窗的連續心跳。此案例保留視窗供人操作。
 
 ## 合併與資源回收
 
@@ -58,7 +78,7 @@ Windows 快取最近一份壓縮快照、執行環境和唯讀依賴包，執行
 
 ## 介面和部署
 
-CLI 和 stdio MCP 共用 `127.0.0.1:7422` 的本機 REST API，必須持有本機權杖。MCP 提供 `start_session`、`finish_session`、`list_devices`、`get_device_status`、`create_snapshot`、`run_test`、`get_job_status`、`get_test_report`、`get_failure_evidence`、`cancel_job`、`retry_test`。用戶端可執行 Node 24 加上本倉庫 `mcp-server/index.ts` 的絕對路徑。用戶端自己的工作區信任與工具審批仍有效。
+CLI 和 stdio MCP 共用 `127.0.0.1:7422` 的本機 REST API，必須持有本機權杖。MCP 提供 `start_session`、`finish_session`、`list_devices`、`get_device_status`、`create_snapshot`、`run_test`、`get_job_status`、`get_test_report`、`get_failure_evidence`、`cancel_job`、`retry_test`、`extend_manual`、`stop_manual`。用戶端可執行 Node 24 加上本倉庫 `mcp-server/index.ts` 的絕對路徑。用戶端自己的工作區信任與工具審批仍有效。
 
 Mac 使用 Node 24.14、uv、Git、Chrome。Windows 使用 x64、已登入的非提升權限工作階段及 Chrome。兩台裝置應保留相同的區域網路位址。新的控制端從本倉庫執行以下命令，現有控制端不要重新初始化。
 

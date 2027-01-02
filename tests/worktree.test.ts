@@ -286,3 +286,76 @@ test('finish repeats task suites once on the clean merged commit and preserves a
   assert.equal(await readFile(join(project, 'file'), 'utf8'), 'dirty main')
   assert.equal(git(project, 'branch', '--list', 'qiutest/*'), '')
 })
+
+test('manual latest releases its own integration tree, credentials and branch after verified closure', async (t) => {
+  const { project, home, open, close } = await fixture(t)
+  open.mock.restore()
+  close.mock.restore()
+  const previous = process.env.QIUTEST_SESSION_OWNER
+  process.env.QIUTEST_SESSION_OWNER = randomUUID()
+  t.after(() => {
+    if (previous === undefined) delete process.env.QIUTEST_SESSION_OWNER
+    else process.env.QIUTEST_SESSION_OWNER = previous
+  })
+  await writeFile(join(home, 'api.token'), 'fixture', { mode: 0o600 })
+  let pulse: import('../controller/manual.ts').Pulse | undefined
+  let stopped = false
+  const server = createApi(
+    {
+      devices: async () => [],
+      dispatch: async () => 1,
+      cancel: async () => {},
+      poll: async () =>
+        stopped ? { status: 'CLOSED', evidence: { records: [{ pid: 42 }] } } : { status: 'RUNNING' },
+    },
+    {
+      home,
+      manualLink: async (_, beat) => {
+        pulse = beat
+        return () => {
+          pulse = undefined
+        }
+      },
+    },
+  )
+  server.listen(0, '127.0.0.1')
+  t.after(() => {
+    server.close()
+  })
+  await once(server, 'listening')
+  const address = server.address()
+  assert(address && typeof address !== 'string')
+  const fetch = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', (url: string, opts: RequestInit) =>
+    fetch('http://127.0.0.1:' + address.port + new URL(url).pathname, opts),
+  )
+  const peer = await start('peer', 'task', project)
+  await writeFile(join(peer.workspaceRoot, 'file'), 'peer edits')
+  const session = await start('manual-' + randomUUID(), 'integration', project)
+  const root = session.workspaceRoot
+  const job = await api.run({ platform: 'windows', suite: 'manual' }, root)
+  const ready = {
+    job: job.id,
+    commit: job.commit,
+    sha256: Reflect.get(job, 'sha256'),
+    sourceDigest: Reflect.get(job, 'sourceDigest'),
+    pid: 42,
+    native: 'FlaUI.UIA3',
+    version: '0.4',
+    interactive: true,
+    handleVerified: true,
+  }
+  assert.equal(pulse!(ready).action, 'hold')
+  await assert.rejects(api.stopManual(job.id, peer.workspaceRoot), /403/)
+  await api.stopManual(job.id, root)
+  assert.equal(pulse!(ready).action, 'stop')
+  stopped = true
+  for (let i = 0; i < 100 && existsSync(join(home, 'claims', session.sessionId + '.json')); i++)
+    await new Promise((r) => setTimeout(r, 60))
+  assert.equal((await api.report(job.id)).status, 'CLOSED')
+  assert.equal(pulse, undefined)
+  assert(!existsSync(root))
+  assert(!existsSync(join(home, 'claims', session.sessionId + '.json')))
+  assert.equal(git(project, 'branch', '--list', session.branch), '')
+  assert.equal(await readFile(join(peer.workspaceRoot, 'file'), 'utf8'), 'peer edits')
+})

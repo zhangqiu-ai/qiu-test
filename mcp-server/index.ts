@@ -73,7 +73,7 @@ export function createServer() {
     'run_test',
     {
       description:
-        'Queue probe, browser or shortcuts on either platform. Windows also supports native (FlaUI), electron (test build and mold restart), and lan (two-device file sync). Shortcuts, electron and lan use a fresh snapshot unless snapshotId is provided.',
+        'Queue probe, browser or shortcuts on either platform. Windows also supports native (FlaUI), electron (test build and mold restart), lan (two-device file sync) and manual (exclusive interactive desktop, only on explicit request). Shortcuts, electron, lan and manual use a fresh snapshot unless snapshotId is provided.',
       inputSchema: {
         workspaceRoot,
         platform: z.enum(platforms),
@@ -91,12 +91,13 @@ export function createServer() {
   server.registerTool(
     'get_job_status',
     {
-      description: 'Check job progress by ID.',
+      description:
+        'Check job progress and manual desktop phase. READY allows interaction. CLOSED is not a test pass.',
       inputSchema: job,
     },
     async ({ jobId, workspaceRoot }) => {
-      const { id, status } = await api.report(jobId, workspaceRoot)
-      return result({ id, status })
+      const { id, status, manual, heldBy } = await api.report(jobId, workspaceRoot)
+      return result({ id, status, manual, heldBy })
     },
   )
 
@@ -119,6 +120,24 @@ export function createServer() {
       const { id, status, evidence } = await api.report(jobId, workspaceRoot)
       return result({ id, status, evidence: evidence ?? null })
     },
+  )
+
+  server.registerTool(
+    'extend_manual',
+    {
+      description: 'Extend the current session’s manual Windows desktop lease.',
+      inputSchema: job,
+    },
+    async ({ jobId, workspaceRoot }) => result(await api.extendManual(jobId, workspaceRoot)),
+  )
+
+  server.registerTool(
+    'stop_manual',
+    {
+      description: 'End the current session’s manual Windows desktop and release its resources.',
+      inputSchema: job,
+    },
+    async ({ jobId, workspaceRoot }) => result(await api.stopManual(jobId, workspaceRoot)),
   )
 
   server.registerTool(

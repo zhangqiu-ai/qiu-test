@@ -1,3 +1,6 @@
+import { connectManual, control, deadline, display, receive, type Manual } from './manual.ts'
+import { disposeManual } from '../cli/worktree.ts'
+import { clearClaim } from '../cli/claims.ts'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import {
   lstatSync,
@@ -32,7 +35,7 @@ const runSchema = z
   .refine((input) => !runError(input))
 type Run = z.infer<typeof runSchema>
 type Result = {
-  status: 'QUEUED' | 'RUNNING' | 'PASSED' | 'FAILED' | 'CANCELLED' | 'ERROR'
+  status: 'QUEUED' | 'RUNNING' | 'PASSED' | 'FAILED' | 'CANCELLED' | 'ERROR' | 'CLOSED'
   evidence?: unknown
 }
 type Bound = Snapshot & Session
@@ -40,6 +43,9 @@ type Job = Partial<Session> & { commit?: string; sourceDigest?: string; sourcePr
   Result & {
     id: string
     sha256: string
+    manual?: Manual
+    heldBy?: string
+    releasedAt?: string
     requestId?: number
     createdAt: string
     updatedAt: string
@@ -96,6 +102,7 @@ export function createApi(
     snapshot = createSnapshot,
     digest = sourceDigest,
     now = Date.now,
+    manualLink = connectManual,
   } = {},
 ) {
   const token = readFileSync(join(home, 'api.token'), 'utf8').trim()
@@ -116,7 +123,7 @@ export function createApi(
   let waiting = 0
   const busy = new Set<string>()
   function serialized<T>(fn: () => Promise<T>): Promise<T> {
-    if (waiting >= 12) throw new HttpError(429, 'Controller busy, retry later')
+    if (waiting >= 12) return Promise.reject(new HttpError(429, 'Controller busy, retry later'))
     waiting++
     const result = tail.then(fn).finally(() => {
       waiting--
@@ -141,7 +148,63 @@ export function createApi(
       if (!active(job) && !job.cancelRequested) jobs.delete(id)
     }
   }
+  let channel: { id: string; close: () => void } | undefined
+  const inFlight = (job: Job) => active(job) || job.cancelRequested
+  const windowsBusy = () => [...jobs.values()].find((j) => j.platform === 'windows' && inFlight(j))
+  const liveManual = () => [...jobs.values()].find((j) => j.manual && inFlight(j))
+  function visible(job: Job) {
+    return job.manual ? { ...job, manual: display(job.manual, now()) } : job
+  }
+  async function listenForWindow(id: string) {
+    if (channel?.id === id) return
+    if (channel) throw new Error('Manual channel busy')
+    const close = await manualLink(home, (data) => {
+      const job = jobs.get(id)
+      if (!job?.manual || !active(job) || job.cancelRequested)
+        throw new HttpError(409, 'Manual session expired')
+      const { state, reply } = receive(job, data, now())
+      store({ ...job, status: 'RUNNING', manual: state })
+      return reply
+    })
+    channel = { id, close }
+  }
+  async function reap(job: Job) {
+    if (
+      job.mode !== 'integration' ||
+      !job.taskId?.startsWith('manual-') ||
+      !job.sessionId ||
+      !job.workspaceRoot ||
+      !job.baseCommit ||
+      !job.branch ||
+      !existsSync(join(home, 'sessions', job.sessionId + '.json'))
+    )
+      return
+    const session: Session = {
+      sessionId: job.sessionId,
+      taskId: job.taskId,
+      workspaceRoot: job.workspaceRoot,
+      baseCommit: job.baseCommit,
+      branch: job.branch,
+      mode: job.mode,
+    }
+    await disposeManual(session, () => {
+      idle(session)
+      bindings.close(session)
+    })
+    await clearClaim(session.workspaceRoot)
+    collect()
+  }
   function store(job: Job) {
+    if (job.manual && !inFlight(job)) {
+      job = { ...job, manual: { ...job.manual, phase: 'CLOSED' } }
+      if (channel?.id === job.id) {
+        channel.close()
+        channel = undefined
+      }
+      void serialized(() => reap(job)).catch(() =>
+        console.error('Preserved manual workspace for review', job.id),
+      )
+    }
     job.updatedAt = timestamp()
     save(join(jobDir, job.id + '.json'), job)
     jobs.set(job.id, job)
@@ -211,7 +274,7 @@ export function createApi(
     }
   }
   async function report(job: Job, session?: Session) {
-    if (!job.snapshotId || active(job)) return job
+    if (!job.snapshotId || active(job)) return visible(job)
     const valid = session && (await serialized(() => current(session, job)))
     return {
       ...job,
@@ -243,6 +306,7 @@ export function createApi(
     const { id, platform, suite, sha256 } = job
     let requestId: number
     try {
+      if (job.manual) await listenForWindow(job.id)
       if (data) linkSync(data.archive, input(id))
       requestId = await adapter.dispatch({ id, platform, suite, sha256 })
     } catch {
@@ -264,7 +328,7 @@ export function createApi(
       ? z
           .array(z.enum(suites))
           .parse(JSON.parse(readFileSync(path, 'utf8')))
-          .filter(usesSnapshot)
+          .filter((s) => s !== 'manual' && usesSnapshot(s))
       : []
   }
   function idle(session: Session) {
@@ -273,6 +337,15 @@ export function createApi(
   }
   async function submit(run: Run, session?: Session, retryOf?: string) {
     const needsSource = usesSnapshot(run.suite)
+    if (run.suite === 'manual' && windowsBusy())
+      throw new HttpError(409, 'Windows busy. Wait for the current jobs to finish.')
+    if (
+      session &&
+      [...jobs.values()].some(
+        (j) => j.manual && j.sessionId === session.sessionId && j.mode === 'integration' && inFlight(j),
+      )
+    )
+      throw new HttpError(409, 'Dedicated manual session already in use')
     if (needsSource && !session) throw new HttpError(403, 'Source tests require a session worktree')
     if (session) bindings.verify(session)
     let data: Bound | undefined
@@ -282,11 +355,17 @@ export function createApi(
       if (!(await current(session, data)))
         throw new HttpError(409, 'Stale snapshot, capture changed source again')
     } else if (needsSource && session) data = await capture(session)
-    if (needsSource && session?.mode === 'task' && run.platform === 'windows')
+    if (needsSource && run.suite !== 'manual' && session?.mode === 'task' && run.platform === 'windows')
       save(suitePath(session), [...new Set([...remembered(session), run.suite])])
     const id = randomUUID()
+    const heldBy =
+      run.platform === 'windows'
+        ? (liveManual()?.id ?? [...jobs.values()].find((j) => j.heldBy && active(j))?.heldBy)
+        : undefined
     const job = store({
       ...run,
+      heldBy,
+      manual: run.suite === 'manual' ? { phase: 'PREPARING' } : undefined,
       ...session,
       commit: data?.commit,
       sourceDigest: data?.sourceDigest,
@@ -299,7 +378,7 @@ export function createApi(
       createdAt: timestamp(),
       updatedAt: timestamp(),
     })
-    return dispatch(job, data)
+    return heldBy ? job : dispatch(job, data)
   }
 
   // Polling and cancellation must not overwrite each other's terminal results.
@@ -308,7 +387,10 @@ export function createApi(
     const requestId = job.requestId
     if (requestId === undefined || (!active(job) && !job.cancelRequested)) return job
     if (cancel && !job.cancelRequested) job = store({ ...job, cancelRequested: true })
-    if (!job.timedOut && now() - Date.parse(job.createdAt) >= timeout) {
+    const due = job.manual
+      ? deadline(job.manual, job.createdAt)
+      : Date.parse(job.releasedAt ?? job.createdAt) + timeout
+    if (!job.timedOut && now() >= due) {
       job = store({
         ...job,
         status: 'ERROR',
@@ -335,13 +417,14 @@ export function createApi(
     // A user may request cancellation while the terminal poll is in flight.
     job = jobs.get(job.id)!
     if (
+      !job.manual &&
       result.retryReason &&
       result.evidence &&
       (result.status === 'ERROR' || result.status === 'FAILED') &&
       !job.infrastructureRetry &&
       !job.cancelRequested &&
       !job.timedOut &&
-      now() - Date.parse(job.createdAt) < timeout
+      now() - Date.parse(job.releasedAt ?? job.createdAt) < timeout
     ) {
       // Persist the spent attempt before dispatch. A crash in this gap is ambiguous,
       // so startup marks it interrupted instead of repeating the request.
@@ -367,9 +450,17 @@ export function createApi(
       (job.timedOut || (job.status === result.status && !result.evidence))
     )
       return job
+    let status = job.timedOut ? ('ERROR' as const) : result.status
+    if (job.manual && status === 'PASSED') status = 'ERROR'
+    if (
+      status === 'CLOSED' &&
+      (!job.manual?.readyAt ||
+        (result.evidence as { records?: { pid?: number }[] })?.records?.at(-1)?.pid !== job.manual.pid)
+    )
+      status = 'ERROR'
     return store({
       ...job,
-      status: job.timedOut ? 'ERROR' : result.status,
+      status,
       pollUnavailable: false,
       evidence: result.evidence,
       cancelRequested: pending ? job.cancelRequested : false,
@@ -390,7 +481,27 @@ export function createApi(
     return pending
   }
 
+  // Held requests never occupy Buildbot queue slots or spend their execution
+  // deadline while a human owns the desktop. Release the frozen inputs FIFO.
+  function resume() {
+    if (waiting || liveManual()) return
+    const windows = [...jobs.values()].filter((j) => j.platform === 'windows' && inFlight(j))
+    if (windows.some((j) => !j.heldBy)) return
+    const first = windows.sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]
+    if (!first) return
+    void serialized(async () => {
+      const current = jobs.get(first.id)
+      if (!current?.heldBy || !active(current)) return
+      const released = store({ ...current, heldBy: undefined, releasedAt: timestamp() })
+      try {
+        return await dispatch(released, released.snapshotId ? lookup(released.snapshotId) : undefined)
+      } catch {
+        return store({ ...released, status: 'ERROR', error: 'Frozen input unavailable' })
+      }
+    }).catch(() => console.error('Could not resume Windows queue'))
+  }
   function monitor() {
+    resume()
     for (const job of jobs.values()) {
       if (job.requestId !== undefined && (active(job) || job.cancelRequested) && !polling.has(job.id)) {
         // A temporary Buildbot outage must not manufacture a passing or failing result.
@@ -440,7 +551,7 @@ export function createApi(
                     status: job.status === 'PASSED' ? 'UNCHECKED' : job.status,
                     freshness: 'UNCHECKED',
                   }
-                : job,
+                : visible(job),
             ),
         }
       }
@@ -477,7 +588,7 @@ export function createApi(
         return data
       }
     }
-    const match = /^\/jobs\/([^/]+)(?:\/(cancel|retry))?$/.exec(path)
+    const match = /^\/jobs\/([^/]+)(?:\/(cancel|retry|stop|extend))?$/.exec(path)
     if (!match || !jobPattern.test(match[1]) || (req.method === 'POST') !== Boolean(match[2])) {
       throw new HttpError(404, 'Unknown endpoint')
     }
@@ -489,6 +600,19 @@ export function createApi(
     const session = bindings.resolve(req, Boolean(job.sessionId && match[2]))
     if (job.sessionId && session && job.sessionId !== session.sessionId)
       throw new HttpError(403, 'Job belongs to another session')
+    if (
+      match[2] === 'extend' ||
+      match[2] === 'stop' ||
+      (match[2] === 'cancel' && job.manual && active(job) && job.manual.readyAt)
+    ) {
+      const latest = jobs.get(job.id)
+      if (!latest?.manual || !active(latest) || latest.cancelRequested)
+        throw new HttpError(409, 'No active manual job')
+      return store({
+        ...latest,
+        manual: control(latest.manual, match[2] === 'extend' ? 'extend' : 'stop', now()),
+      })
+    }
     if (match[2] === 'retry') {
       if (active(job) || job.cancelRequested) throw new HttpError(409, 'Job is still active')
       const { platform, suite, snapshotId } = job
@@ -496,6 +620,7 @@ export function createApi(
     }
     if (match[2] === 'cancel') {
       if (!active(job)) return report(job, session)
+      if (job.heldBy) return store({ ...job, status: 'CANCELLED', heldBy: undefined })
       if (job.requestId === undefined && !polling.has(job.id))
         throw new HttpError(409, 'Dispatch still in progress')
       try {
@@ -520,9 +645,15 @@ export function createApi(
   server.once('listening', () => {
     // Never redispatch an ambiguous job after a controller restart.
     for (const job of jobs.values()) {
+      if (job.heldBy) continue
       if (active(job) && job.requestId === undefined)
         store({ ...job, status: 'ERROR', cancelRequested: false, error: 'Dispatch interrupted' })
-      else if (!active(job) && !job.cancelRequested) rmSync(input(job.id), { force: true })
+      else if (!active(job) && !job.cancelRequested) {
+        rmSync(input(job.id), { force: true })
+        if (job.manual && job.sessionId && existsSync(join(home, 'sessions', job.sessionId + '.json')))
+          void serialized(() => reap(job)).catch(() => console.error('Manual checkout retained', job.id))
+      } else if (job.manual)
+        void listenForWindow(job.id).catch(() => console.error('Manual heartbeat unavailable'))
     }
     monitor()
     const timer = setInterval(monitor, 1500)
@@ -536,6 +667,7 @@ export function createApi(
       }
     }, 3600000)
     server.once('close', () => {
+      channel?.close()
       clearInterval(timer)
       clearInterval(cleanup)
     })

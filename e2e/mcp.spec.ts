@@ -43,7 +43,7 @@ test('MCP lists the Windows suites and rejects unsupported targets before dispat
   )
   try {
     const run = (await client.listTools()).tools.find((tool) => tool.name === 'run_test')
-    const suites = ['native', 'electron', 'lan']
+    const suites = ['native', 'electron', 'lan', 'manual']
     expect(run?.inputSchema.properties?.suite).toMatchObject({ enum: expect.arrayContaining(suites) })
     for (const suite of suites) {
       const denied = await client.callTool({ name: 'run_test', arguments: { platform: 'macos', suite } })

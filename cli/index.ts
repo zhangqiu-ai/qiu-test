@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { start, finish as release } from './worktree.ts'
 import { headers, openClaim, clearClaim, type Open } from './claims.ts'
+import type { Manual } from '../controller/manual.ts'
 import type { Session } from '../controller/sessions.ts'
+import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -9,24 +11,32 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 
 export const platforms = ['windows', 'macos'] as const
-export const suites = ['probe', 'shortcuts', 'browser', 'electron', 'native', 'lan'] as const
+export const suites = ['probe', 'shortcuts', 'browser', 'electron', 'native', 'lan', 'manual'] as const
 export const jobPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
 export const snapshotPattern = /^[a-zA-Z0-9_-]+$/
 type Device = { name: string; platform: string; online: boolean }
-type Job = Partial<Session> & { id: string; status: string; commit?: string; evidence?: unknown }
+type Job = Partial<Session> & {
+  id: string
+  status: string
+  suite?: Run['suite']
+  commit?: string
+  evidence?: unknown
+  heldBy?: string
+  manual?: Manual
+}
 type Run = { platform: (typeof platforms)[number]; suite: (typeof suites)[number]; snapshotId?: string }
 export function usesSnapshot(suite: Run['suite']) {
-  return suite === 'shortcuts' || suite === 'electron' || suite === 'lan'
+  return suite === 'shortcuts' || suite === 'electron' || suite === 'lan' || suite === 'manual'
 }
 
 export function runError({ platform, suite, snapshotId }: Run) {
-  if (platform !== 'windows' && ['electron', 'native', 'lan'].includes(suite))
+  if (platform !== 'windows' && ['electron', 'native', 'lan', 'manual'].includes(suite))
     return suite + ' requires Windows'
   if (snapshotId !== undefined && !usesSnapshot(suite))
-    return 'Only shortcuts, electron and lan use a snapshot'
+    return 'Only shortcuts, electron, lan and manual use a snapshot'
 }
 
-const terminal = new Set(['PASSED', 'FAILED', 'CANCELLED', 'ERROR', 'STALE', 'ARCHIVED'])
+const terminal = new Set(['PASSED', 'FAILED', 'CANCELLED', 'ERROR', 'STALE', 'ARCHIVED', 'CLOSED'])
 
 async function request<T>(path: string, body?: object, root?: string, key?: string): Promise<T> {
   const home = process.env.QIUTEST_HOME || join(homedir(), '.local/share/qiu-test')
@@ -72,16 +82,22 @@ export const api = {
   run: (input: Run, root?: string) => request<Job>('/jobs', input, root),
   report: (id: string, root?: string) => request<Job>(jobPath(id), undefined, root),
   retry: (id: string, root?: string) => request<Job>(jobPath(id) + '/retry', {}, root),
+  extendManual: (id: string, root?: string) => request<Job>(jobPath(id) + '/extend', {}, root),
+  stopManual: (id: string, root?: string) => request<Job>(jobPath(id) + '/stop', {}, root),
   cancel: (id: string, root?: string) => request<unknown>(jobPath(id) + '/cancel', {}, root),
 }
 
 const usage = `qiu-test start TASK | finish | integrate TASK [--suite electron|shortcuts|lan] | gc [--apply]
 Source tests require a dedicated worktree. Run inside it or supply --workspace PATH.
 qiu-test devices | snapshot | jobs
-qiu-test run [--platform windows|macos] [--suite probe|shortcuts|browser|electron|native|lan] [--source snapshot | --snapshot ID] [--wait]
+qiu-test run [--platform windows|macos] [--suite probe|shortcuts|browser|electron|native|lan|manual] [--source snapshot | --snapshot ID] [--wait]
 qiu-test report ID | retry ID [--wait] | cancel ID
+qiu-test manual latest [--wait] [--workspace PROJECT]
+qiu-test manual status|extend|stop ID [--workspace PATH]
+For manual runs --wait returns when the Windows desktop is READY. CLOSED does not imply acceptance.
+Jobs held by a manual session remain queued and pause the --wait timeout.
 Defaults to windows probe. A snapshot without --suite selects shortcuts.
-Windows only: electron, native, lan. Snapshots: shortcuts, electron, lan. All commands accept --json.`
+Windows only: electron, native, lan, manual. Snapshots: shortcuts, electron, lan, manual. All commands accept --json.`
 
 function choice<T extends string>(value: string, allowed: readonly T[]): T {
   const match = allowed.find((option) => option === value)
@@ -89,17 +105,40 @@ function choice<T extends string>(value: string, allowed: readonly T[]): T {
   return match
 }
 
-async function finish(job: Job, wait: boolean, root?: string) {
-  const deadline = Date.now() + 20 * 60_000
+async function waitForJob(job: Job, wait: boolean, root?: string, manual = job.suite === 'manual') {
+  let deadline = Date.now() + 20 * 60_000
+  let announced: string | undefined
   while (wait && !terminal.has(job.status)) {
-    if (Date.now() >= deadline) throw new Error('Timed out waiting for job ' + job.id)
-    await delay(1000)
+    if (manual && job.status === 'RUNNING' && job.manual?.phase === 'READY') return { data: job, code: 0 }
+    const now = Date.now()
+    const heldBy = job.status === 'QUEUED' ? job.heldBy : undefined
+    if (heldBy && heldBy !== announced)
+      console.error(JSON.stringify({ id: job.id, status: job.status, heldBy }))
+    announced = heldBy
+    if (!heldBy && now >= deadline) throw new Error('Timed out waiting for job ' + job.id)
+    await delay(heldBy ? 5000 : 1000)
     job = await api.report(job.id, root)
+    if (heldBy) deadline += Date.now() - now
   }
-  return { data: job, code: terminal.has(job.status) && job.status !== 'PASSED' ? 1 : 0 }
+  return { data: job, code: terminal.has(job.status) && (manual || job.status !== 'PASSED') ? 1 : 0 }
+}
+
+async function manualLatest(root: string | undefined, wait: boolean) {
+  const { workspaceRoot } = await start('manual-' + randomUUID(), 'integration', root)
+  let job: Job
+  try {
+    job = await api.run({ platform: 'windows', suite: 'manual' }, workspaceRoot)
+  } catch (error) {
+    // A lost response can leave an active job. The controller protects its workspace.
+    await release(workspaceRoot).catch(() => {})
+    throw error
+  }
+  const { data, code } = await waitForJob(job, wait, workspaceRoot, true)
+  return { data: { ...data, workspaceRoot }, code }
 }
 
 export async function integrate(id: string, suites: Run['suite'][], cwd: string, expected?: string) {
+  if (suites.includes('manual')) throw new Error('Manual sessions cannot run as integration checks')
   const session = await start(id, 'integration', cwd)
   const results: Job[] = []
   try {
@@ -107,7 +146,7 @@ export async function integrate(id: string, suites: Run['suite'][], cwd: string,
     const root = session.workspaceRoot
     const snapshot = await api.snapshot(root)
     for (const suite of suites) {
-      const result = await finish(
+      const result = await waitForJob(
         await api.run({ platform: 'windows', suite, snapshotId: snapshot.id }, root),
         true,
         root,
@@ -142,15 +181,16 @@ export async function execute(args: string[]) {
   })
   if (values.help || !args.length) return { data: usage, code: 0 }
   const root = values.workspace
-  const needsId = ['start', 'integrate', 'report', 'retry', 'cancel'].includes(command)
+  const latest = command === 'manual' && id === 'latest'
+  const needsId = ['start', 'integrate', 'report', 'retry', 'cancel', 'manual'].includes(command)
   const runOptions = [values.platform, values.suite, values.source, values.snapshot]
   if (
-    extra.length ||
+    extra.length !== (command === 'manual' && !latest ? 1 : 0) ||
     needsId !== (id !== undefined) ||
     (values.apply && command !== 'gc') ||
     (command === 'integrate' && (values.platform || values.source || values.snapshot || root)) ||
     (!['integrate', 'run'].includes(command) && runOptions.some((value) => value !== undefined)) ||
-    (values.wait && !['run', 'retry'].includes(command))
+    (values.wait && !latest && !['run', 'retry'].includes(command))
   )
     throw new Error(usage)
   switch (command) {
@@ -173,10 +213,18 @@ export async function execute(args: string[]) {
       return { data: await api.snapshot(root), code: 0 }
     case 'jobs':
       return { data: await api.jobs(), code: 0 }
+    case 'manual': {
+      if (latest) return manualLatest(root, !!values.wait)
+      const action = choice(id, ['status', 'extend', 'stop'] as const)
+      const jobId = extra[0]
+      if (action === 'status') return waitForJob(await api.report(jobId, root), false, root, true)
+      const control = action === 'extend' ? api.extendManual : api.stopManual
+      return { data: await control(jobId, root), code: 0 }
+    }
     case 'report':
-      return finish(await api.report(id, root), false)
+      return waitForJob(await api.report(id, root), false)
     case 'retry':
-      return finish(await api.retry(id, root), !!values.wait, root)
+      return waitForJob(await api.retry(id, root), !!values.wait, root)
     case 'cancel':
       return { data: await api.cancel(id, root), code: 0 }
     case 'run': {
@@ -190,7 +238,12 @@ export async function execute(args: string[]) {
       const suite = choice(values.suite ?? (values.source || snapshotId ? 'shortcuts' : 'probe'), suites)
       const error = runError({ platform, suite, snapshotId: snapshotId ?? values.source })
       if (error) throw new Error(error)
-      return finish(await api.run({ platform, suite, snapshotId }, root), !!values.wait, root)
+      return waitForJob(
+        await api.run({ platform, suite, snapshotId }, root),
+        !!values.wait,
+        root,
+        suite === 'manual',
+      )
     }
     default:
       throw new Error(usage)

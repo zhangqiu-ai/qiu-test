@@ -21,7 +21,7 @@ if actual == 'windows' and len(sys.argv) == 11 and sys.argv[-2] == '--inner':
     for key in ('TEMP', 'TMP', 'TMPDIR'):
         os.environ[key] = str(workspace)
 target, node, suite, sha, browser_sha, job, native_sha, electron_sha = sys.argv[1:]
-if target != actual or suite not in (('probe','shortcuts','browser','native','electron','lan') if actual=='windows' else ('probe','shortcuts','browser')):
+if target != actual or suite not in (('probe','shortcuts','browser','native','electron','manual','lan') if actual=='windows' else ('probe','shortcuts','browser')):
     sys.exit('Wrong platform or suite')
 if actual == 'windows' and not workspace:
     from isolation import supervise
@@ -68,9 +68,12 @@ with (nullcontext(workspace) if workspace else tempfile.TemporaryDirectory(dir=P
         with proof.open('rb') as source:
             meta['sourceProof'] = digest(source)
     print('QIUTEST '+json.dumps(dict(**meta,sha256=sha)),flush=True)
-    if suite=='electron':
+    if suite in ('electron','manual'):
         from desktop import check
-        sys.exit(check(node,job,native_sha,workspace,dest,electron_sha,meta['commit']))
+        manual = None
+        if suite=='manual':
+            manual = dict(job=job,sha256=sha,commit=meta['commit'],sourceDigest=meta['sourceDigest'])
+        sys.exit(check(node,job,native_sha,workspace,dest,electron_sha,meta['commit'],manual))
     if suite=='lan':
         shutil.copyfile(dest/'tests/fixtures/localFtpEndpoint.ts',dest/'localFtpEndpoint.ts')
         shutil.copyfile('windows.ts',dest/'windows.ts')

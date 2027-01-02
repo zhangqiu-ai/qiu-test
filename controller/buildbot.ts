@@ -132,7 +132,7 @@ export async function poll(
   }
   const archivePath = join(home, 'evidence', job.id + '.zip')
   const archive =
-    ['browser', 'electron', 'native'].includes(job.suite) &&
+    ['browser', 'electron', 'native', 'manual'].includes(job.suite) &&
     steps.some((s) => s.name === 'evidence' && s.results === 0) &&
     statSync(archivePath, { throwIfNoEntry: false })?.size
       ? archivePath
@@ -163,7 +163,9 @@ export async function poll(
       : request.results === 2
         ? ('FAILED' as const)
         : request.results === 0 && confirmed
-          ? ('PASSED' as const)
+          ? job.suite === 'manual'
+            ? ('CLOSED' as const)
+            : ('PASSED' as const)
           : ('ERROR' as const)
   // A worker disconnect normally unclaims the original Buildbot request (RETRY).
   // Never compete with Buildbot or add another attempt after it already requeued one.
@@ -256,6 +258,15 @@ function confirmedEvidence(
   if (records.length < 3 || !digest(job.sha256) || snapshot.sha256 !== job.sha256) return false
   if (job.suite === 'shortcuts') return result.exitCode === 0
   if (job.platform !== 'windows') return false
+  if (job.suite === 'manual')
+    return (
+      archive &&
+      result.manualClosed === true &&
+      result.native === 'FlaUI.UIA3' &&
+      ['stopped', 'expired', 'window-closed'].includes(String(result.reason)) &&
+      Number.isSafeInteger(result.pid) &&
+      typeof result.version === 'string'
+    )
   if (job.suite === 'electron')
     return archive && result.native === 'FlaUI.UIA3' && result.moldRestarted === true
   return (

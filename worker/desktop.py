@@ -3,7 +3,7 @@ import json, os, re, shutil, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 from deps import extract_dependencies,digest
 
-def check(node,job,native_sha,workspace,dest=None,electron_sha=None,commit=None):
+def check(node,job,native_sha,workspace,dest=None,electron_sha=None,commit=None,manual=None):
     if digest(Path('native.zip'))!=native_sha: raise ValueError('Native tool digest mismatch')
     native=workspace/'native'
     with zipfile.ZipFile('native.zip') as z: z.extractall(native)
@@ -13,9 +13,9 @@ def check(node,job,native_sha,workspace,dest=None,electron_sha=None,commit=None)
             print(run.stdout,flush=True)
             evidence.writestr('native.json',run.stdout.removeprefix('QIUTEST '))
             return run.returncode
-        return electron(node,dest,electron_sha,native,evidence,commit)
+        return electron(node,dest,electron_sha,native,evidence,commit,manual)
 
-def prepare_fixture(dest):
+def prepare_fixture(dest,manual=False):
     # The shared fixture forwards TMPDIR only. Win32 uses TMP/TEMP for the
     # isolation check, and requires the system root to launch native children.
     path=dest/'e2e/fixtures/transition-electron.ts'
@@ -26,15 +26,25 @@ def prepare_fixture(dest):
         WINDIR: process.env.WINDIR, COMSPEC: process.env.COMSPEC,
         USERPROFILE: root, LOCALAPPDATA: root, APPDATA: root,
         CHECKPOINT_DISABLE: "1", PRISMA_HIDE_UPDATE_MESSAGE: "1",''')
+    if manual:
+        # A human session can last hours. Keep only a bounded diagnostic tail
+        # and never copy user activity logs into the evidence bundle.
+        append='diagnostics += chunk.toString();'
+        if source.count(append)!=2: raise ValueError('Recheck manual diagnostic limits')
+        source=source.replace(append,'diagnostics = (diagnostics + chunk.toString()).slice(-131072);')
+        start=source.index('await cp(')
+        end=source.index('.catch(() => undefined);',start)+len('.catch(() => undefined);')
+        source=source[:start]+source[end:]
     path.write_text(source,encoding='utf8')
-    name='transition-electron-qiutest.spec.ts'
+    name='transition-electron-manual.spec.ts' if manual else 'transition-electron-qiutest.spec.ts'
     shutil.copyfile(name,dest/'e2e'/name)
+    return name
 
-def electron(node,dest,electron_sha,native,evidence,commit):
+def electron(node,dest,electron_sha,native,evidence,commit,manual):
     extract_dependencies(electron_sha,dest)
     with zipfile.ZipFile('runtime.zip') as runtime:
         runtime.extractall(dest/'dist-codex-runtime')
-    prepare_fixture(dest)
+    spec=prepare_fixture(dest,manual is not None)
     env={k:os.environ[k] for k in ('SystemRoot','WINDIR','COMSPEC','PATHEXT','ProgramFiles',
         'ProgramFiles(x86)','SystemDrive','PATH','ProgramData','ProgramW6432') if k in os.environ}
     home=native.parent/'profile'
@@ -58,8 +68,11 @@ def electron(node,dest,electron_sha,native,evidence,commit):
             ('generate',['node_modules/prisma/build/index.js','generate']),
             ('test-build',['scripts/build-electron-test.mjs']),
             ('playwright',['node_modules/playwright/cli.js','test','--config','e2e/transition-electron.config.ts',
-                'transition-electron-qiutest.spec.ts'])]:
+                spec])]:
             print('Running '+stage,flush=True)
+            if manual is not None and stage=='playwright':
+                from manual import run_manual
+                return run_manual([node,*args,'--trace','off'],dest,home,env,evidence,sanitized,manual)
             # Keep only a bounded tail in memory, even on noisy failures.
             with tempfile.TemporaryFile(dir=home) as log:
                 result=subprocess.run([node,*args],cwd=dest,env=env,stdout=log,stderr=subprocess.STDOUT,
@@ -82,7 +95,7 @@ def electron(node,dest,electron_sha,native,evidence,commit):
         return 0
     finally:
         budget=56*1024*1024
-        for f in sorted(output.rglob('*'),key=lambda p:p.suffix=='.zip'):
+        for f in (() if manual is not None else sorted(output.rglob('*'),key=lambda p:p.suffix=='.zip')):
             if f.is_file() and not f.is_symlink() and f.suffix in ('.png','.log','.json','.zip','.md') and f.stat().st_size<=budget:
                 budget-=f.stat().st_size
                 if f.suffix in ('.log','.md','.json'):

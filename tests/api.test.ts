@@ -46,6 +46,7 @@ async function fixture(t: TestContext) {
   let clock = Date.now()
   let archive = ''
   let saved = 0
+  let beat: import('../controller/manual.ts').Pulse | undefined
   let server: Server
   let url = ''
   const results = new Map<number, 'CANCELLED' | 'PASSED'>()
@@ -79,7 +80,18 @@ async function fixture(t: TestContext) {
   }
   async function start() {
     if (server?.listening) await new Promise((resolve) => server.close(resolve))
-    server = createApi(adapter, { home, snapshot, digest: async () => fingerprint, now: () => clock })
+    server = createApi(adapter, {
+      home,
+      snapshot,
+      manualLink: async (_home, pulse) => {
+        beat = pulse
+        return () => {
+          beat = undefined
+        }
+      },
+      digest: async () => fingerprint,
+      now: () => clock,
+    })
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     const address = server.address()
@@ -118,6 +130,7 @@ async function fixture(t: TestContext) {
   const inputSession = { workspaceRoot, taskId: 'test', mode: 'task' }
   await call('/sessions', inputSession)
   return {
+    heartbeat: (body: unknown) => beat!(body),
     inputSession,
     change: () => {
       fingerprint = 'e'.repeat(64)
@@ -396,4 +409,84 @@ test('session credentials and source freshness are required across dispatch, rep
   assert.equal(f.dispatched.length, 1)
   await f.call('/sessions/close', {})
   await f.call('/snapshots', {}, 403)
+})
+
+test('manual reserves Windows until confirmed close, verifies identity and restores the held queue', async (t) => {
+  const f = await fixture(t)
+  const run = { platform: 'windows', suite: 'manual' }
+  await f.call('/jobs', { ...run, platform: 'macos' }, 400)
+  const job = await f.call('/jobs', run)
+  const path = '/jobs/' + job.id
+  assert.equal(job.manual.phase, 'PREPARING')
+  await f.call('/jobs', run, 409)
+  await f.call(path + '/extend', {}, 409)
+  const held = await f.call('/jobs', { ...run, suite: 'shortcuts' })
+  assert.equal(held.heldBy, job.id)
+  assert.equal(f.dispatched.length, 1)
+  const other = await f.call('/jobs', { ...run, suite: 'probe' })
+  assert.equal((await f.call('/jobs/' + other.id + '/cancel', {})).status, 'CANCELLED')
+  const mac = await f.call('/jobs', { platform: 'macos', suite: 'probe' })
+  assert.equal(mac.requestId, 2)
+  f.pass()
+  await f.start()
+  assert.equal((await f.terminal(mac.id)).status, 'PASSED')
+  f.expire(6)
+  const pulse = {
+    job: job.id,
+    commit: job.commit,
+    sourceDigest: job.sourceDigest,
+    sha256: job.sha256,
+    pid: 42,
+    version: '1',
+    interactive: true,
+    native: 'FlaUI.UIA3',
+    handleVerified: true,
+  }
+  assert.throws(() => f.heartbeat({ ...pulse, interactive: false }))
+  assert.throws(() => f.heartbeat({ ...pulse, sourceDigest: 'c'.repeat(64) }))
+  assert.equal(f.heartbeat(pulse).remainingSeconds, 7200)
+  assert.throws(() => f.heartbeat({ ...pulse, pid: 1 }))
+  await f.call(path + '/stop', {}, 403, { 'x-qiutest-key': '2'.repeat(64) })
+  f.expire(60)
+  await f.start()
+  assert.equal((await f.call(path)).manual.phase, 'DISCONNECTED')
+  await f.call(path + '/extend', {}, 409)
+  assert.equal(f.heartbeat(pulse).remainingSeconds, 3600)
+  for (let i = 0; i < 6; i++) await f.call(path + '/extend', {})
+  await f.call(path + '/extend', {}, 409)
+  assert.equal(f.heartbeat(pulse).remainingSeconds, 7 * 3600)
+  assert.equal((await f.call(path + '/stop', {})).manual.phase, 'STOPPING')
+  assert.equal(f.heartbeat(pulse).action, 'stop')
+  assert.equal(f.dispatched.length, 2)
+  f.adapter.poll = async (id) =>
+    id === 1 ? { status: 'CLOSED', evidence: { records: [{ pid: 42 }] } } : { status: 'RUNNING' }
+  await f.start()
+  assert.equal((await f.terminal(job.id)).status, 'CLOSED')
+  for (let i = 0; i < 100 && f.dispatched.length < 3; i++) await delay(30)
+  assert.equal(f.dispatched.length, 3)
+  assert.equal((await f.call('/jobs/' + held.id)).requestId, 3)
+  assert.deepEqual(f.cancelled, [])
+})
+
+test('manual expiry cannot become an automated pass or a post-merge suite', async (t) => {
+  const f = await fixture(t)
+  const job = await f.call('/jobs', { platform: 'windows', suite: 'manual' })
+  const pulse = {
+    job: job.id,
+    commit: job.commit,
+    sourceDigest: job.sourceDigest,
+    sha256: job.sha256,
+    pid: 42,
+    version: '1',
+    interactive: true,
+    native: 'FlaUI.UIA3',
+    handleVerified: true,
+  }
+  f.heartbeat(pulse)
+  f.expire(120)
+  assert.equal(f.heartbeat(pulse).action, 'stop')
+  f.pass()
+  await f.start()
+  assert.equal((await f.terminal(job.id)).status, 'ERROR')
+  assert.deepEqual((await f.call('/sessions/suites')).suites, [])
 })

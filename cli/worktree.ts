@@ -180,3 +180,19 @@ export async function finish(workspaceRoot: string) {
   await remove(info, root, commit)
   return integration.length ? { ...closed, integration } : closed
 }
+
+// Only "manual latest" owns the whole checkout. A developer's task worktree
+// must survive the window closing, even if it happens to be clean.
+export async function disposeManual(session: Session, close: () => void) {
+  if (session.mode !== 'integration' || !/^manual-[0-9a-f-]{36}$/.test(session.taskId))
+    throw Error('Not a temporary manual checkout')
+  const info = await projectInfo()
+  const root = session.workspaceRoot
+  if ((await checkManaged(info, root)) !== session.baseCommit)
+    throw Error('Preserving changed manual checkout')
+  const path = marker(info.common, root)
+  if (!(await lstat(path)).isFile()) throw Error('Missing owner')
+  checkBinding(JSON.parse(await readFile(path, 'utf8')), session)
+  close()
+  await remove(info, root, session.baseCommit)
+}
