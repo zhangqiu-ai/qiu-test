@@ -51,7 +51,9 @@ export async function dispatch({
   platform,
   suite,
   sha256,
+  profile = 'temporary',
 }: {
+  profile?: string
   id: string
   platform: string
   suite: string
@@ -60,7 +62,7 @@ export async function dispatch({
   const [, ids] = await control<[number, Record<string, number>]>(
     'forceschedulers/test-' + platform,
     'force',
-    { job: id, reason: id, suite, sha256 },
+    { job: id, reason: id, suite, sha256, profile },
   )
   const [request] = Object.values(ids)
   if (Object.keys(ids).length !== 1 || !Number.isSafeInteger(request)) throw new Error('Invalid request ID')

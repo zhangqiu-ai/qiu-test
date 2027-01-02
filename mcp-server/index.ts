@@ -2,7 +2,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { api, jobPattern, platforms, runError, snapshotPattern, suites } from '../cli/index.ts'
+import { api, manualLatest, jobPattern, platforms, runError, snapshotPattern, suites } from '../cli/index.ts'
 
 function result(data: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(data) }] }
@@ -70,10 +70,20 @@ export function createServer() {
   )
 
   server.registerTool(
+    'start_manual_latest',
+    {
+      description:
+        'On explicit request, open the latest feature/dev version on Windows using the persistent manual profile. Poll get_job_status until READY.',
+      inputSchema: { projectRoot: z.string().max(2048) },
+    },
+    async ({ projectRoot }) => result((await manualLatest(projectRoot)).data),
+  )
+
+  server.registerTool(
     'run_test',
     {
       description:
-        'Queue probe, browser or shortcuts on either platform. Windows also supports native (FlaUI), electron (test build and mold restart), lan (two-device file sync) and manual (exclusive interactive desktop, only on explicit request). Shortcuts, electron, lan and manual use a fresh snapshot unless snapshotId is provided.',
+        'Queue probe, browser or shortcuts on either platform. Windows also supports native (FlaUI), electron (test build and mold restart), lan (two-device file sync) and manual (disposable task preview without persistent data, only on explicit request). Shortcuts, electron, lan and manual use a fresh snapshot unless snapshotId is provided.',
       inputSchema: {
         workspaceRoot,
         platform: z.enum(platforms),

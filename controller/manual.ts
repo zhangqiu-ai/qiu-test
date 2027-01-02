@@ -6,8 +6,21 @@ import { HttpError } from './sessions.ts'
 
 const hour = 3600000
 const iso = (ms: number) => new Date(ms).toISOString()
+const profile = z
+  .object({
+    previousCommit: z
+      .string()
+      .regex(/^[a-f0-9]{40}$/)
+      .nullable(),
+    backupCount: z.number().int().min(0).max(5),
+    resumed: z.boolean(),
+    rollbackVerified: z.literal(true).optional(),
+  })
+  .strict()
+  .refine((p) => p.resumed === Boolean(p.previousCommit))
 const heartbeat = z
   .object({
+    profile: profile.optional(),
     job: z.string().uuid(),
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
     commit: z.string().regex(/^[a-f0-9]{40}$/),
@@ -20,6 +33,11 @@ const heartbeat = z
   })
   .strict()
 export type Manual = {
+  storage?: 'persistent' | 'temporary' | 'seed' | 'verify'
+  profile?: z.infer<typeof profile>
+  availableCommit?: string
+  updateCheckedAt?: string
+  updateCheckFailed?: boolean
   phase: 'PREPARING' | 'READY' | 'STOPPING' | 'DISCONNECTED' | 'CLOSED'
   readyAt?: string
   expiresAt?: string
@@ -32,7 +50,12 @@ export type Manual = {
   handleVerified?: boolean
 }
 type Identity = { id: string; sha256: string; commit?: string; sourceDigest?: string; manual?: Manual }
-type Reply = { action: 'hold' | 'stop'; remainingSeconds: number; expiresAt: string }
+type Reply = {
+  updateAvailable?: boolean
+  action: 'hold' | 'stop'
+  remainingSeconds: number
+  expiresAt: string
+}
 export type Pulse = (data: unknown) => Reply
 
 export function receive(job: Identity, data: unknown, now: number): { state: Manual; reply: Reply } {
@@ -42,6 +65,14 @@ export function receive(job: Identity, data: unknown, now: number): { state: Man
   const before = job.manual
   if (
     !before ||
+    Boolean(details.profile) !== Boolean(before.storage && before.storage !== 'temporary') ||
+    (before.storage === 'seed' && details.profile?.resumed) ||
+    (before.storage === 'verify' &&
+      (!details.profile?.resumed ||
+        details.profile.previousCommit === commit ||
+        !details.profile.backupCount ||
+        !details.profile.rollbackVerified)) ||
+    (before.profile && JSON.stringify(before.profile) !== JSON.stringify(details.profile)) ||
     before.phase === 'CLOSED' ||
     job.id !== id ||
     job.sha256 !== sha256 ||
@@ -63,6 +94,7 @@ export function receive(job: Identity, data: unknown, now: number): { state: Man
   return {
     state,
     reply: {
+      ...(before.availableCommit ? { updateAvailable: true } : {}),
       action: stop ? 'stop' : 'hold',
       remainingSeconds: Math.max(0, Math.ceil((Date.parse(expiresAt) - now) / 1000)),
       expiresAt,

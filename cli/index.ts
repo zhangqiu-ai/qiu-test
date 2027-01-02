@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-import { start, finish as release } from './worktree.ts'
+import { start, startLatest, finish as release } from './worktree.ts'
 import { headers, openClaim, clearClaim, type Open } from './claims.ts'
 import type { Manual } from '../controller/manual.ts'
 import type { Session } from '../controller/sessions.ts'
-import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -24,7 +23,12 @@ type Job = Partial<Session> & {
   heldBy?: string
   manual?: Manual
 }
-type Run = { platform: (typeof platforms)[number]; suite: (typeof suites)[number]; snapshotId?: string }
+type Run = {
+  recover?: true
+  platform: (typeof platforms)[number]
+  suite: (typeof suites)[number]
+  snapshotId?: string
+}
 export function usesSnapshot(suite: Run['suite']) {
   return suite === 'shortcuts' || suite === 'electron' || suite === 'lan' || suite === 'manual'
 }
@@ -92,8 +96,11 @@ Source tests require a dedicated worktree. Run inside it or supply --workspace P
 qiu-test devices | snapshot | jobs
 qiu-test run [--platform windows|macos] [--suite probe|shortcuts|browser|electron|native|lan|manual] [--source snapshot | --snapshot ID] [--wait]
 qiu-test report ID | retry ID [--wait] | cancel ID
-qiu-test manual latest [--wait] [--workspace PROJECT]
+qiu-test manual latest|recover [--wait] [--workspace PROJECT]
 qiu-test manual status|extend|stop ID [--workspace PATH]
+manual recover only reopens the last verified version with its matching profile.
+manual latest uses the persistent offline profile and newest verified feature/dev commit.
+run --suite manual is a disposable preview of session code.
 For manual runs --wait returns when the Windows desktop is READY. CLOSED does not imply acceptance.
 Jobs held by a manual session remain queued and pause the --wait timeout.
 Defaults to windows probe. A snapshot without --suite selects shortcuts.
@@ -123,11 +130,14 @@ async function waitForJob(job: Job, wait: boolean, root?: string, manual = job.s
   return { data: job, code: terminal.has(job.status) && (manual || job.status !== 'PASSED') ? 1 : 0 }
 }
 
-async function manualLatest(root: string | undefined, wait: boolean) {
-  const { workspaceRoot } = await start('manual-' + randomUUID(), 'integration', root)
+export async function manualLatest(root: string | undefined, wait = false, recover = false) {
+  const { workspaceRoot } = await startLatest(root, recover)
   let job: Job
   try {
-    job = await api.run({ platform: 'windows', suite: 'manual' }, workspaceRoot)
+    job = await api.run(
+      { platform: 'windows', suite: 'manual', ...(recover ? { recover: true as const } : {}) },
+      workspaceRoot,
+    )
   } catch (error) {
     // A lost response can leave an active job. The controller protects its workspace.
     await release(workspaceRoot).catch(() => {})
@@ -181,7 +191,7 @@ export async function execute(args: string[]) {
   })
   if (values.help || !args.length) return { data: usage, code: 0 }
   const root = values.workspace
-  const latest = command === 'manual' && id === 'latest'
+  const latest = command === 'manual' && (id === 'latest' || id === 'recover')
   const needsId = ['start', 'integrate', 'report', 'retry', 'cancel', 'manual'].includes(command)
   const runOptions = [values.platform, values.suite, values.source, values.snapshot]
   if (
@@ -214,7 +224,7 @@ export async function execute(args: string[]) {
     case 'jobs':
       return { data: await api.jobs(), code: 0 }
     case 'manual': {
-      if (latest) return manualLatest(root, !!values.wait)
+      if (latest) return manualLatest(root, !!values.wait, id === 'recover')
       const action = choice(id, ['status', 'extend', 'stop'] as const)
       const jobId = extra[0]
       if (action === 'status') return waitForJob(await api.report(jobId, root), false, root, true)

@@ -15,6 +15,48 @@ def check(node,job,native_sha,workspace,dest=None,electron_sha=None,commit=None,
             return run.returncode
         return electron(node,dest,electron_sha,native,evidence,commit,manual)
 
+
+def adapt_manual_profile(source):
+    # Change only the manual fixture in the restored source snapshot. If the
+    # initialization or disposal code drifts, fail before opening any profile.
+    def patch(before, after):
+        nonlocal source
+        if source.count(before)!=1:
+            raise ValueError('Recheck manual Electron profile integration')
+        source=source.replace(before,after)
+
+    source='import { manualProfileRoot, migrateManualProfile } from "./manual-profile";\n'+source
+    patch('const root = await mkdtemp(', '''const profile = await manualProfileRoot();
+  const root = profile ?? await mkdtemp(''')
+    patch('await mkdir(path.join(root, "userData"));',
+          'if (!profile) await mkdir(path.join(root, "userData"));')
+    patch('if (stopped) await rm(root, { recursive: true, force: true });',
+          'if (!profile && stopped) await rm(root, { recursive: true, force: true });')
+    # The app checks that its isolated root is a direct child of os.tmpdir().
+    # Keep build tools, the renderer server and Prisma in the disposable run.
+    patch('app = await _electron.launch({',
+          '''const temp = profile ? path.dirname(profile) : tmpdir();
+    app = await _electron.launch({''')
+    patch('TMPDIR: tmpdir(),', 'TMPDIR: temp,')
+    launch=source.index('app = await _electron.launch({')
+    source=source[:launch]+source[launch:].replace('TEMP: tmpdir(), TMP: tmpdir(), ', 'TEMP: temp, TMP: temp, ', 1)
+    patch('localStorage.setItem("i18nextLng", "zh-CN");',
+          '''if (!localStorage.getItem("i18nextLng")) localStorage.setItem("i18nextLng", "zh-CN");''')
+    patch('execFileSync(\n    process.execPath,',
+          'const deploy = (database: string) => execFileSync(\n    process.execPath,')
+    patch('DATABASE_URL: `file:${path.join(root, "template.db")}`,',
+          'DATABASE_URL: `file:${database.split(path.sep).join("/")}`,')
+    patch('''  await copyFile(
+    path.join(root, "template.db"),
+    path.join(root, "userData", "qiuge_helper.db"),
+  );''','''  if (profile) {
+    await migrateManualProfile(root, deploy);
+  } else {
+    deploy(path.join(root, "template.db"));
+    await copyFile(path.join(root, "template.db"), path.join(root, "userData", "qiuge_helper.db"));
+  }''')
+    return source
+
 def prepare_fixture(dest,manual=False):
     # The shared fixture forwards TMPDIR only. Win32 uses TMP/TEMP for the
     # isolation check, and requires the system root to launch native children.
@@ -22,8 +64,8 @@ def prepare_fixture(dest,manual=False):
     source=path.read_text(encoding='utf8')
     if source.count('env: {')!=2: raise ValueError('Recheck Windows fixture environment')
     source=source.replace('env: {','''env: {
-        TEMP: tmpdir(), TMP: tmpdir(), SystemRoot: process.env.SystemRoot,
-        WINDIR: process.env.WINDIR, COMSPEC: process.env.COMSPEC,
+        TEMP: tmpdir(), TMP: tmpdir(), SystemRoot: process.env.SystemRoot!,
+        WINDIR: process.env.WINDIR!, COMSPEC: process.env.COMSPEC!,
         USERPROFILE: root, LOCALAPPDATA: root, APPDATA: root,
         CHECKPOINT_DISABLE: "1", PRISMA_HIDE_UPDATE_MESSAGE: "1",''')
     if manual:
@@ -34,7 +76,8 @@ def prepare_fixture(dest,manual=False):
         source=source.replace(append,'diagnostics = (diagnostics + chunk.toString()).slice(-131072);')
         start=source.index('await cp(')
         end=source.index('.catch(() => undefined);',start)+len('.catch(() => undefined);')
-        source=source[:start]+source[end:]
+        source=adapt_manual_profile(source[:start]+source[end:])
+        shutil.copyfile('manual-profile.ts',path.with_name('manual-profile.ts'))
     path.write_text(source,encoding='utf8')
     name='transition-electron-manual.spec.ts' if manual else 'transition-electron-qiutest.spec.ts'
     shutil.copyfile(name,dest/'e2e'/name)

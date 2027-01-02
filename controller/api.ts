@@ -1,5 +1,6 @@
 import { connectManual, control, deadline, display, receive, type Manual } from './manual.ts'
-import { disposeManual } from '../cli/worktree.ts'
+import { execFileSync } from 'node:child_process'
+import { disposeManual, latestCommit, lastReadyCommit, lastReadyRef } from '../cli/worktree.ts'
 import { clearClaim } from '../cli/claims.ts'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import {
@@ -21,7 +22,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { jobPattern, platforms, runError, snapshotPattern, suites, usesSnapshot } from '../cli/index.ts'
-import { HttpError, sessionStore, type Session } from './sessions.ts'
+import { HttpError, isLatest, sessionStore, type Session } from './sessions.ts'
 import { beginCapture, deduplicate, retain } from './retention.ts'
 import { sourceDigest, createSnapshot, type Snapshot } from '../snapshot/index.ts'
 
@@ -29,6 +30,7 @@ const runSchema = z
   .object({
     platform: z.enum(platforms),
     suite: z.enum(suites),
+    recover: z.literal(true).optional(),
     snapshotId: z.string().max(128).regex(snapshotPattern).optional(),
   })
   .strict()
@@ -59,7 +61,7 @@ type Job = Partial<Session> & { commit?: string; sourceDigest?: string; sourcePr
   }
 interface Adapter {
   devices(): Promise<Array<{ name: string; platform: string; online: boolean }>>
-  dispatch(job: Pick<Job, 'id' | 'platform' | 'suite' | 'sha256'>): Promise<number>
+  dispatch(job: Pick<Job, 'id' | 'platform' | 'suite' | 'sha256'> & { profile?: string }): Promise<number>
   poll(requestId: number, job: Job): Promise<Result & { retryReason?: string }>
   cancel(requestId: number): Promise<void>
 }
@@ -103,6 +105,7 @@ export function createApi(
     digest = sourceDigest,
     now = Date.now,
     manualLink = connectManual,
+    developmentTip = latestCommit,
   } = {},
 ) {
   const token = readFileSync(join(home, 'api.token'), 'utf8').trim()
@@ -163,6 +166,26 @@ export function createApi(
       if (!job?.manual || !active(job) || job.cancelRequested)
         throw new HttpError(409, 'Manual session expired')
       const { state, reply } = receive(job, data, now())
+      if (!job.manual.readyAt && !state.stopAt && state.storage === 'persistent' && !job.recover) {
+        execFileSync(
+          'git',
+          [
+            '--no-optional-locks',
+            '-c',
+            'core.hooksPath=/dev/null',
+            '-C',
+            project,
+            'update-ref',
+            lastReadyRef,
+            job.commit!,
+          ],
+          {
+            stdio: 'ignore',
+            timeout: 2000,
+            env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+          },
+        )
+      }
       store({ ...job, status: 'RUNNING', manual: state })
       return reply
     })
@@ -170,8 +193,9 @@ export function createApi(
   }
   async function reap(job: Job) {
     if (
+      !isLatest(job) ||
+      !job.taskId ||
       job.mode !== 'integration' ||
-      !job.taskId?.startsWith('manual-') ||
       !job.sessionId ||
       !job.workspaceRoot ||
       !job.baseCommit ||
@@ -211,7 +235,8 @@ export function createApi(
     pruneHistory()
     if (!active(job) && !job.cancelRequested) {
       rmSync(input(job.id), { force: true })
-      rmSync(join(home, 'input', job.id + '.runtime.zip'), { force: true })
+      for (const suffix of ['.runtime.zip', '.electron.zip', '.electron.sha256'])
+        rmSync(join(home, 'input', job.id + suffix), { force: true })
     }
     return job
   }
@@ -308,7 +333,13 @@ export function createApi(
     try {
       if (job.manual) await listenForWindow(job.id)
       if (data) linkSync(data.archive, input(id))
-      requestId = await adapter.dispatch({ id, platform, suite, sha256 })
+      const storage = job.manual?.storage
+      const profile = job.recover
+        ? 'recover'
+        : storage === 'seed' || storage === 'verify'
+          ? storage + '-' + job.sessionId
+          : storage
+      requestId = await adapter.dispatch({ id, platform, suite, sha256, ...(profile ? { profile } : {}) })
     } catch {
       return store({
         ...job,
@@ -337,6 +368,11 @@ export function createApi(
   }
   async function submit(run: Run, session?: Session, retryOf?: string) {
     const needsSource = usesSnapshot(run.suite)
+    const persistent = session && isLatest(session)
+    if (run.recover && !persistent) throw new HttpError(403, 'Recovery requires a dedicated manual checkout')
+    if (persistent && (run.suite !== 'manual' || run.snapshotId))
+      throw new HttpError(409, 'Start a fresh latest manual session')
+    const rehearsal = session?.mode === 'task' && session.taskId === 'rehearsal-' + session.sessionId
     if (run.suite === 'manual' && windowsBusy())
       throw new HttpError(409, 'Windows busy. Wait for the current jobs to finish.')
     if (
@@ -355,6 +391,12 @@ export function createApi(
       if (!(await current(session, data)))
         throw new HttpError(409, 'Stale snapshot, capture changed source again')
     } else if (needsSource && session) data = await capture(session)
+    if (persistent) {
+      const currentTip = await (run.recover ? lastReadyCommit() : developmentTip()).catch(() => null)
+      if (!currentTip) throw new HttpError(503, 'Could not confirm latest development version')
+      if (data?.commit !== currentTip)
+        throw new HttpError(409, 'Development branch advanced. Start latest again.')
+    }
     if (needsSource && run.suite !== 'manual' && session?.mode === 'task' && run.platform === 'windows')
       save(suitePath(session), [...new Set([...remembered(session), run.suite])])
     const id = randomUUID()
@@ -365,7 +407,19 @@ export function createApi(
     const job = store({
       ...run,
       heldBy,
-      manual: run.suite === 'manual' ? { phase: 'PREPARING' } : undefined,
+      manual:
+        run.suite === 'manual'
+          ? {
+              phase: 'PREPARING',
+              storage: persistent
+                ? 'persistent'
+                : rehearsal
+                  ? session.baseCommit === data?.commit
+                    ? 'seed'
+                    : 'verify'
+                  : 'temporary',
+            }
+          : undefined,
       ...session,
       commit: data?.commit,
       sourceDigest: data?.sourceDigest,
@@ -500,8 +554,36 @@ export function createApi(
       }
     }).catch(() => console.error('Could not resume Windows queue'))
   }
+  let checking = false
+  async function checkUpdates(job: Job) {
+    checking = true
+    try {
+      const tip = await developmentTip().catch(() => undefined)
+      const latest = jobs.get(job.id)
+      if (!latest?.manual || !active(latest) || latest.manual.phase !== 'READY') return
+      store({
+        ...latest,
+        manual: {
+          ...latest.manual,
+          updateCheckedAt: timestamp(),
+          updateCheckFailed: !tip,
+          availableCommit: tip ? (tip !== latest.commit ? tip : undefined) : latest.manual.availableCommit,
+        },
+      })
+    } finally {
+      checking = false
+    }
+  }
   function monitor() {
     resume()
+    const manual = liveManual()
+    if (
+      !checking &&
+      manual?.manual?.storage === 'persistent' &&
+      manual.manual.phase === 'READY' &&
+      (!manual.manual.updateCheckedAt || now() - Date.parse(manual.manual.updateCheckedAt) >= 300_000)
+    )
+      void checkUpdates(manual).catch(() => console.error('Manual version check failed'))
     for (const job of jobs.values()) {
       if (job.requestId !== undefined && (active(job) || job.cancelRequested) && !polling.has(job.id)) {
         // A temporary Buildbot outage must not manufacture a passing or failing result.
@@ -650,6 +732,8 @@ export function createApi(
         store({ ...job, status: 'ERROR', cancelRequested: false, error: 'Dispatch interrupted' })
       else if (!active(job) && !job.cancelRequested) {
         rmSync(input(job.id), { force: true })
+        for (const suffix of ['.runtime.zip', '.electron.zip', '.electron.sha256'])
+          rmSync(join(home, 'input', job.id + suffix), { force: true })
         if (job.manual && job.sessionId && existsSync(join(home, 'sessions', job.sessionId + '.json')))
           void serialized(() => reap(job)).catch(() => console.error('Manual checkout retained', job.id))
       } else if (job.manual)

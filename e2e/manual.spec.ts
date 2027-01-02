@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { isLatest } from '../controller/sessions.ts'
 import { api } from '../cli/index.ts'
 
 // Explicit handoff only. The Windows Playwright runner owns the native window.
@@ -10,7 +11,7 @@ const id = process.env.QIUTEST_MANUAL_JOB
 const root = process.env.QIUTEST_WORKSPACE
 if (id && root) {
   test('hand off a verified Windows desktop with a renewable lease', async ({}, info) => {
-    test.setTimeout(980_000)
+    test.setTimeout(1_120_000)
     const commit = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
     const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
     const initial = await api.report(id, root)
@@ -38,6 +39,15 @@ if (id && root) {
     await expect
       .poll(async () => Date.parse((await read()).manual!.lastSeen!), { timeout: 30000, intervals: [2000] })
       .toBeGreaterThan(Date.parse(state.lastSeen!))
+    if (isLatest(initial)) {
+      expect(state.storage).toBe('persistent')
+      expect(state.profile).toMatchObject({ resumed: expect.any(Boolean), backupCount: expect.any(Number) })
+      if (state.profile?.resumed && state.profile.previousCommit !== commit)
+        expect(state.profile.backupCount).toBeGreaterThan(0)
+      await expect
+        .poll(async () => (await read()).manual?.updateCheckedAt, { timeout: 135000, intervals: [2000] })
+        .toBeTruthy()
+    }
     const current = await read()
     expect(current.manual).toMatchObject({ phase: 'READY', pid: state.pid, readyAt: state.readyAt, version })
     await info.attach('ready', { body: JSON.stringify(current), contentType: 'application/json' })

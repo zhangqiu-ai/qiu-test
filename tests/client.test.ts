@@ -178,6 +178,7 @@ test('MCP exposes only registered actions and uses the same REST client', async 
     'list_devices',
     'retry_test',
     'run_test',
+    'start_manual_latest',
     'start_session',
     'stop_manual',
   ])

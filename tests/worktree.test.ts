@@ -10,7 +10,7 @@ import { test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { api } from '../cli/index.ts'
 import { createApi } from '../controller/api.ts'
-import { start, finish } from '../cli/worktree.ts'
+import { start, finish, startLatest } from '../cli/worktree.ts'
 
 const git = (root: string, ...args: string[]) =>
   execFileSync(
@@ -234,13 +234,14 @@ test('finish repeats task suites once on the clean merged commit and preserves a
   })
   await writeFile(join(home, 'api.token'), 'fixture', { mode: 0o600 })
   const seen: string[] = []
+  let running = true
   let fail = false
   const server = createApi(
     {
       devices: async () => [],
       dispatch: async (job) => seen.push(job.suite),
       cancel: async () => {},
-      poll: async () => ({ status: fail ? 'FAILED' : 'PASSED' }),
+      poll: async () => ({ status: running ? 'RUNNING' : fail ? 'FAILED' : 'PASSED' }),
     },
     { home },
   )
@@ -259,6 +260,7 @@ test('finish repeats task suites once on the clean merged commit and preserves a
   await writeFile(join(a.workspaceRoot, 'file'), 'task')
   const run = await api.run({ platform: 'windows', suite: 'shortcuts' }, a.workspaceRoot)
   await assert.rejects(api.plan(a.workspaceRoot), /409/)
+  running = false
   git(a.workspaceRoot, 'commit', '-qam', 'task')
   git(project, 'merge', '--ff-only', a.branch)
   await writeFile(join(project, 'peer'), 'merged peer')
@@ -300,6 +302,7 @@ test('manual latest releases its own integration tree, credentials and branch af
   await writeFile(join(home, 'api.token'), 'fixture', { mode: 0o600 })
   let pulse: import('../controller/manual.ts').Pulse | undefined
   let stopped = false
+  let tip = git(project, 'rev-parse', 'HEAD')
   const server = createApi(
     {
       devices: async () => [],
@@ -310,6 +313,7 @@ test('manual latest releases its own integration tree, credentials and branch af
     },
     {
       home,
+      developmentTip: async () => tip,
       manualLink: async (_, beat) => {
         pulse = beat
         return () => {
@@ -331,9 +335,18 @@ test('manual latest releases its own integration tree, credentials and branch af
   )
   const peer = await start('peer', 'task', project)
   await writeFile(join(peer.workspaceRoot, 'file'), 'peer edits')
-  const session = await start('manual-' + randomUUID(), 'integration', project)
+  git(project, 'remote', 'add', 'origin', project)
+  const session = await startLatest(project)
   const root = session.workspaceRoot
-  const job = await api.run({ platform: 'windows', suite: 'manual' }, root)
+  const startManual = () => api.run({ platform: 'windows', suite: 'manual' }, root)
+  const current = tip
+  tip = '0'.repeat(40)
+  await assert.rejects(startManual(), /409/)
+  tip = current
+  await assert.rejects(api.run({ platform: 'windows', suite: 'electron' }, root), /409/)
+  const job = await startManual()
+  assert.equal(job.manual?.storage, 'persistent')
+  tip = 'b'.repeat(40)
   const ready = {
     job: job.id,
     commit: job.commit,
@@ -344,7 +357,15 @@ test('manual latest releases its own integration tree, credentials and branch af
     version: '0.4',
     interactive: true,
     handleVerified: true,
+    profile: { resumed: false, previousCommit: null, backupCount: 0 },
   }
+  assert.throws(() => pulse!({ ...ready, profile: undefined }), /mismatch/)
+  assert.equal(pulse!(ready).action, 'hold')
+  assert.equal(git(project, 'rev-parse', 'refs/qiutest/last-manual-ready'), current)
+  for (let i = 0; i < 90 && !(await api.report(job.id, root)).manual?.availableCommit; i++)
+    await new Promise((r) => setTimeout(r, 50))
+  assert.equal((await api.report(job.id, root)).manual?.availableCommit, tip)
+  assert.equal(pulse!(ready).updateAvailable, true)
   assert.equal(pulse!(ready).action, 'hold')
   await assert.rejects(api.stopManual(job.id, peer.workspaceRoot), /403/)
   await api.stopManual(job.id, root)

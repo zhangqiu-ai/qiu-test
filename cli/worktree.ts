@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { api, integrate } from './index.ts'
-import { registration, type Session } from '../controller/sessions.ts'
+import { isLatest, manualRef, registration, reservedTask, type Session } from '../controller/sessions.ts'
 
 const run = promisify(execFile)
 const target = 'refs/heads/feature/dev'
@@ -14,6 +14,7 @@ const idPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
 async function git(cwd: string, ...args: string[]) {
   // A parent Git hook can export GIT_DIR, GIT_INDEX_FILE and other checkout overrides.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')))
+  env.GIT_TERMINAL_PROMPT = '0'
   const { stdout } = await run('git', ['--no-optional-locks', ...args], { cwd, env, timeout: 120_000 })
   return stdout.trimEnd()
 }
@@ -37,23 +38,102 @@ function marker(common: string, root: string) {
   return join(common, 'worktrees', basename(root), 'qiutest-owner.json')
 }
 
+// Fetch only the requested ref. A unique destination, no refmap and no
+// FETCH_HEAD keep simultaneous checks independent of each developer's pull.
+async function developmentTip(project: string) {
+  const ref = 'refs/qiutest/check/' + randomUUID()
+  try {
+    await git(
+      project,
+      'fetch',
+      '--quiet',
+      '--no-tags',
+      '--no-prune',
+      '--no-write-fetch-head',
+      '--no-auto-maintenance',
+      '--no-recurse-submodules',
+      '--refmap=',
+      'origin',
+      target + ':' + ref,
+    )
+  } catch {
+    throw Error('Cannot verify origin/feature/dev. Check the connection and repository access.')
+  }
+  const remote = await git(project, 'rev-parse', '--verify', ref)
+  try {
+    const local = await git(project, 'rev-parse', '--verify', target)
+    if (local === remote) return local
+    const base = await git(project, 'merge-base', local, remote).catch(() => null)
+    if (base === local) return remote
+    if (base === remote) return local
+    throw Error('Local and remote feature/dev diverged. No version selected.')
+  } finally {
+    await git(project, 'update-ref', '-d', ref, remote)
+  }
+}
+
+export async function latestCommit(): Promise<string> {
+  return developmentTip((await projectInfo()).project)
+}
+
+// Preserve the exact source of the last verified handoff, independent of
+// temporary checkout retention and the future position of feature/dev.
+export const lastReadyRef = 'refs/qiutest/last-manual-ready'
+export async function lastReadyCommit() {
+  const { project } = await projectInfo()
+  return git(project, 'rev-parse', '--verify', lastReadyRef + '^{commit}').catch(() => {
+    throw Error('No verified manual version to recover')
+  })
+}
+export async function startLatest(cwd = process.cwd(), recover = false): Promise<Session> {
+  const id = randomUUID()
+  return create('manual-' + id, 'integration', cwd, id, recover ? 'recover' : 'latest')
+}
+
+export async function startRehearsal(project: string): Promise<Session> {
+  const id = randomUUID()
+  return create('rehearsal-' + id, 'task', project, id, 'rehearsal')
+}
+
 export async function start(taskId: string, mode: 'task' | 'integration' = 'task', cwd = process.cwd()) {
   if (
     !registration.shape.taskId.safeParse(taskId).success ||
-    !registration.shape.mode.safeParse(mode).success
+    !registration.shape.mode.safeParse(mode).success ||
+    reservedTask.test(taskId)
   )
     throw new Error('Invalid task ID or mode')
+  return create(taskId, mode, cwd, randomUUID(), 'local')
+}
+
+async function create(
+  taskId: string,
+  mode: Session['mode'],
+  cwd: string,
+  id: string,
+  source: 'latest' | 'local' | 'rehearsal' | 'recover',
+) {
   const { project, common, parent } = await projectInfo()
   if ((await commonDir(cwd)) !== common) throw new Error('Run from the registered Git repository')
   const disk = await statfs(dirname(parent))
   if (disk.bavail * disk.bsize < 2 * 1024 ** 3) throw Error('Insufficient worktree space')
-  const baseCommit = await git(project, 'rev-parse', '--verify', target)
-  const id = randomUUID()
+  const latest = source === 'latest' || source === 'recover'
+  const baseCommit =
+    source === 'recover'
+      ? await lastReadyCommit()
+      : latest
+        ? await developmentTip(project)
+        : await git(project, 'rev-parse', '--verify', source === 'rehearsal' ? target + '^1' : target)
   const workspaceRoot = join(parent, id)
   const branch = 'qiutest/' + id
   await mkdir(parent, { recursive: true, mode: 0o700 })
   if ((await realpath(parent)) !== parent) throw new Error('Unexpected worktree parent')
-  await git(project, 'worktree', 'add', '--quiet', '--no-track', '-b', branch, workspaceRoot, baseCommit)
+  if (latest) await git(project, 'update-ref', manualRef(id), baseCommit, '')
+  try {
+    await git(project, 'worktree', 'add', '--quiet', '--no-track', '-b', branch, workspaceRoot, baseCommit)
+  } catch (error) {
+    if (latest) await git(project, 'update-ref', '-d', manualRef(id), baseCommit)
+    throw error
+  }
   try {
     const session = await api.open({ workspaceRoot, taskId, mode })
     const binding = { sessionId: id, workspaceRoot, taskId, branch, mode, baseCommit }
@@ -63,7 +143,7 @@ export async function start(taskId: string, mode: 'task' | 'integration' = 'task
   } catch (error) {
     // Never force rollback. A concurrent edit or commit makes this checkout non-disposable.
     try {
-      await remove({ project, common, parent }, workspaceRoot, baseCommit)
+      await remove({ project, common, parent }, workspaceRoot, baseCommit, latest)
     } catch {
       throw new Error('Registration failed. Preserved checkout at ' + workspaceRoot, { cause: error })
     }
@@ -79,7 +159,7 @@ function checkBinding(actual: Session, expected: Session) {
 
 type Project = Awaited<ReturnType<typeof projectInfo>>
 
-async function checkManaged({ project, common, parent }: Project, root: string) {
+async function checkManaged({ project, common, parent }: Project, root: string, latest = false) {
   const id = basename(root)
   if (!idPattern.test(id) || dirname(root) !== parent || (await realpath(root)) !== root)
     throw new Error('Not a managed worktree')
@@ -125,9 +205,16 @@ async function checkManaged({ project, common, parent }: Project, root: string) 
     '!! playwright-report/',
     '!! .e2e-vite-cache/',
   ])
-  if (files.split('\0').some((file) => file && !caches.has(file)))
+  if (files.split('\0').some((file) => file && (latest || !caches.has(file))))
     throw new Error('Preserving dirty worktree at ' + root)
   const commit = await git(root, 'rev-parse', 'HEAD')
+  if (latest) {
+    // The remote may be ahead of the shared checkout. Only the exact
+    // unmodified, privately pinned base is disposable in that case.
+    if (commit !== (await git(project, 'rev-parse', '--verify', manualRef(id))))
+      throw Error('Manual checkout changed')
+    return commit
+  }
   try {
     await git(root, 'merge-base', '--is-ancestor', commit, target)
   } catch {
@@ -136,20 +223,22 @@ async function checkManaged({ project, common, parent }: Project, root: string) 
   return commit
 }
 
-async function remove(info: Project, root: string, expectedCommit: string) {
-  if ((await checkManaged(info, root)) !== expectedCommit) throw new Error('Worktree HEAD changed')
+async function remove(info: Project, root: string, expectedCommit: string, latest = false) {
+  if ((await checkManaged(info, root, latest)) !== expectedCommit) throw new Error('Worktree HEAD changed')
   await git(info.project, 'worktree', 'remove', '--', root)
   // Delete only the exact merged ref we just checked, never a later commit.
   const ref = 'refs/heads/qiutest/' + basename(root)
   const entries = await git(info.project, 'worktree', 'list', '--porcelain', '-z')
   if (entries.split('\0').includes('branch ' + ref)) throw new Error('Branch checked out elsewhere')
   await git(info.project, 'update-ref', '-d', ref, expectedCommit)
+  if (latest) await git(info.project, 'update-ref', '-d', manualRef(basename(root)), expectedCommit)
 }
 
 export async function finish(workspaceRoot: string) {
   const info = await projectInfo()
   const root = resolve(workspaceRoot)
-  const commit = await checkManaged(info, root)
+  if (!idPattern.test(basename(root)) || dirname(root) !== info.parent || (await realpath(root)) !== root)
+    throw new Error('Not a managed worktree')
   const path = marker(info.common, root)
   if (!(await lstat(path)).isFile()) throw new Error('Missing worktree owner')
   const owner: Session = JSON.parse(await readFile(path, 'utf8'))
@@ -159,6 +248,9 @@ export async function finish(workspaceRoot: string) {
     owner.branch !== 'qiutest/' + basename(root)
   )
     throw new Error('Worktree owner mismatch')
+  const latest = isLatest(owner)
+  const commit = await checkManaged(info, root, latest)
+  if (latest && commit !== owner.baseCommit) throw Error('Manual checkout changed')
   let integration: Awaited<ReturnType<typeof integrate>> = []
   if (owner.mode === 'task' && commit !== owner.baseCommit) {
     const { suites } = await api.plan(root)
@@ -177,22 +269,21 @@ export async function finish(workspaceRoot: string) {
   }
   const closed = await api.close(root)
   checkBinding(closed, owner)
-  await remove(info, root, commit)
+  await remove(info, root, commit, latest)
   return integration.length ? { ...closed, integration } : closed
 }
 
 // Only "manual latest" owns the whole checkout. A developer's task worktree
 // must survive the window closing, even if it happens to be clean.
 export async function disposeManual(session: Session, close: () => void) {
-  if (session.mode !== 'integration' || !/^manual-[0-9a-f-]{36}$/.test(session.taskId))
-    throw Error('Not a temporary manual checkout')
+  if (!isLatest(session)) throw Error('Not a temporary manual checkout')
   const info = await projectInfo()
   const root = session.workspaceRoot
-  if ((await checkManaged(info, root)) !== session.baseCommit)
+  if ((await checkManaged(info, root, true)) !== session.baseCommit)
     throw Error('Preserving changed manual checkout')
   const path = marker(info.common, root)
   if (!(await lstat(path)).isFile()) throw Error('Missing owner')
   checkBinding(JSON.parse(await readFile(path, 'utf8')), session)
   close()
-  await remove(info, root, session.baseCommit)
+  await remove(info, root, session.baseCommit, true)
 }

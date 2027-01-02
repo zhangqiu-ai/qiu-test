@@ -24,6 +24,19 @@ export type Session = z.infer<typeof registration> & {
   baseCommit: string
   branch: string
 }
+// A persistent manual checkout and an isolated upgrade rehearsal have distinct
+// origins. Never infer either role from the task name prefix alone.
+export const reservedTask = /^(?:manual|rehearsal)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+export function isLatest(session: Partial<Session>) {
+  return (
+    session.mode === 'integration' &&
+    !!session.sessionId &&
+    session.taskId === 'manual-' + session.sessionId &&
+    reservedTask.test(session.taskId)
+  )
+}
+export const manualRef = (id: string) => 'refs/qiutest/manual/' + z.string().uuid().parse(id)
+
 const keyDigest = (key: string) => createHash('sha256').update(key).digest()
 function credential(req: IncomingMessage) {
   const key = req.headers['x-qiutest-key']
@@ -43,7 +56,7 @@ export function sessionStore(home: string, project: string) {
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trimEnd()
   const pathFor = (id: string) => join(dir, z.string().uuid().parse(id) + '.json')
-  function inspect(root: string, mode: Session['mode'], initial = false) {
+  function inspect(root: string, mode: Session['mode'], taskId: string, initial = false) {
     const id = basename(root)
     try {
       if (
@@ -67,12 +80,18 @@ export function sessionStore(home: string, project: string) {
       )
         throw Error()
       const commit = git(root, 'rev-parse', '--verify', 'HEAD')
-      if (
-        (initial || mode === 'integration') &&
-        (commit !== git(project, 'rev-parse', 'refs/heads/feature/dev') ||
-          git(root, 'status', '--porcelain', '--untracked-files=normal'))
-      )
-        throw Error()
+      const manual = isLatest({ mode, taskId, sessionId: id })
+      const rehearsal = mode === 'task' && taskId === 'rehearsal-' + id
+      if (initial && reservedTask.test(taskId) && !manual && !rehearsal) throw Error()
+      if (initial || mode === 'integration') {
+        const ref = manual ? manualRef(id) : rehearsal ? 'refs/heads/feature/dev^1' : 'refs/heads/feature/dev'
+        const ignored = manual || rehearsal ? ['--ignored=matching'] : []
+        if (
+          commit !== git(project, 'rev-parse', '--verify', ref) ||
+          git(root, 'status', '--porcelain', '--untracked-files=normal', ...ignored)
+        )
+          throw Error()
+      }
       return { sessionId: id, branch, commit }
     } catch {
       throw new HttpError(409, 'Unregistered, dirty initial worktree or incorrect branch/base')
@@ -82,7 +101,7 @@ export function sessionStore(home: string, project: string) {
     const parsed = registration.safeParse(body)
     if (!parsed.success) throw new HttpError(400, 'Invalid worktree registration')
     const { workspaceRoot, mode } = parsed.data
-    const { sessionId, branch, commit: baseCommit } = inspect(workspaceRoot, mode, true)
+    const { sessionId, branch, commit: baseCommit } = inspect(workspaceRoot, mode, parsed.data.taskId, true)
     const session = { ...parsed.data, sessionId, branch, baseCommit }
     const keyHash = credential(req).toString('hex')
     try {
@@ -114,7 +133,7 @@ export function sessionStore(home: string, project: string) {
   }
   function verify(session: Session) {
     if (!existsSync(pathFor(session.sessionId))) throw new HttpError(403, 'Session closed')
-    const { sessionId, branch, commit } = inspect(session.workspaceRoot, session.mode)
+    const { sessionId, branch, commit } = inspect(session.workspaceRoot, session.mode, session.taskId)
     if (
       sessionId !== session.sessionId ||
       branch !== session.branch ||
@@ -128,7 +147,7 @@ export function sessionStore(home: string, project: string) {
     resolve,
     verify,
     close(session: Session) {
-      inspect(session.workspaceRoot, 'task')
+      inspect(session.workspaceRoot, 'task', session.taskId)
       const path = pathFor(session.sessionId)
       renameSync(path, path + '.closed')
       return session

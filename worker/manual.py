@@ -2,6 +2,8 @@
 from http.client import HTTPSConnection, HTTPException
 from ipaddress import IPv4Address
 import json
+import os
+import re
 from pathlib import Path
 import ssl
 import subprocess
@@ -91,6 +93,8 @@ def supervise(proc, folder, identity, pulse):
                     print('Manual window verified and acknowledged', flush=True)
                 deadline = min(hard_limit, now + seconds)
                 next_pulse = now + 8
+                if reply.get('updateAvailable') is True and not (folder/'update-available').exists():
+                    (folder/'update-available').touch()
                 if not seconds:
                     reason = 'expired'
                 elif reply['action'] == 'stop':
@@ -110,7 +114,48 @@ def supervise(proc, folder, identity, pulse):
 
 
 def run_manual(command, dest, home, env, evidence, sanitized, identity):
-    pulse = controller(Path(sys.executable).parent)
+    root = Path(sys.executable).parent
+    pulse = controller(root)
+    mode = os.environ.get('QIUTEST_PROFILE_MODE', 'temporary')
+    if mode == 'temporary':
+        return launch(command, dest, home, env, evidence, sanitized, identity, pulse)
+
+    from profile_store import Profile, verify_rollback, tree_size
+    from isolation import extended, remove_tree
+    match = re.fullmatch(r'(seed|verify)-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})', mode)
+    base = root/'manual'
+    if match:
+        phase, session = match.groups()
+        env['QIUTEST_REHEARSAL'] = phase
+        base = base/('rehearsal-' + session)
+    elif mode not in ('persistent', 'recover'):
+        raise ValueError('Unknown manual storage mode')
+    with Profile(base/'qiuge-helper', identity['commit'], identity['job'], recover=mode=='recover') as store:
+        details = store.info()
+        if match:
+            if (phase == 'verify') != details['resumed']:
+                raise RuntimeError('Unexpected rehearsal profile state')
+            if phase == 'verify':
+                details['rollbackVerified'] = verify_rollback(home)
+                if not details['backupCount'] or details['previousCommit'] == identity['commit']:
+                    raise RuntimeError('Upgrade rehearsal requires a new commit')
+        env['QIUTEST_PROFILE_ROOT'] = str(store.root)
+
+        def verified_pulse(payload):
+            if not store.accepted:
+                store.accept()
+            return pulse(dict(**payload, profile=details))
+
+        code = launch(command, dest, home, env, evidence, sanitized, identity, verified_pulse)
+    # Only the separate, uniquely named synthetic dataset is disposable.
+    if match and phase == 'verify' and code == 0:
+        tree_size(extended(base))
+        remove_tree(base)
+        print('Rehearsal profile reclaimed', flush=True)
+    return code
+
+
+def launch(command, dest, home, env, evidence, sanitized, identity, pulse):
     folder = home/'manual'
     folder.mkdir()
     env['QIUTEST_MANUAL_DIR'] = str(folder)
@@ -135,6 +180,10 @@ def run_manual(command, dest, home, env, evidence, sanitized, identity):
             except subprocess.TimeoutExpired:
                 proc.kill()  # The outer Windows Job Object reaps descendants.
             reader.join(timeout=2)
+            if os.environ.get('QIUTEST_PROFILE_MODE') in ('persistent', 'recover'):
+                # User data and browser activity never go into an uploaded diagnostic.
+                evidence.writestr('manual.log', type(error).__name__)
+                return 1
             evidence.writestr('playwright.log', sanitized(bytes(tail)))
             log = folder/'electron.log'
             if log.is_file() and not log.is_symlink() and log.stat().st_size <= TAIL:
